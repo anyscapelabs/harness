@@ -1,0 +1,437 @@
+package composio
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Client struct {
+	baseURL      string
+	apiKey       string
+	googleAuthID string
+	http         *http.Client
+	toolkitMu    sync.RWMutex
+	toolkitCache map[string]Toolkit
+}
+
+type Toolkit struct {
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+	Logo string `json:"logo"`
+}
+
+type LinkResult struct {
+	ConnectedAccountID string
+	RedirectURL        string
+}
+
+type ConnectedAccount struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Toolkit struct {
+		Slug string `json:"slug"`
+	} `json:"toolkit"`
+}
+
+type ToolSpec struct {
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+func NewClient(baseURL, apiKey, googleAuthID string) *Client {
+	return &Client{
+		baseURL:      strings.TrimRight(baseURL, "/"),
+		apiKey:       strings.TrimSpace(apiKey),
+		googleAuthID: strings.TrimSpace(googleAuthID),
+		http:         &http.Client{Timeout: 30 * time.Second},
+		toolkitCache: make(map[string]Toolkit),
+	}
+}
+
+func (c *Client) Configured() bool {
+	return c.apiKey != ""
+}
+
+func LogoURL(slug string) string {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if slug == "" {
+		return ""
+	}
+	return "https://logos.composio.dev/api/" + url.PathEscape(slug)
+}
+
+func (c *Client) Toolkit(ctx context.Context, slug string) (Toolkit, error) {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if slug == "" {
+		return Toolkit{}, errors.New("toolkit slug is required")
+	}
+	c.toolkitMu.RLock()
+	if cached, ok := c.toolkitCache[slug]; ok {
+		c.toolkitMu.RUnlock()
+		return cached, nil
+	}
+	c.toolkitMu.RUnlock()
+
+	if c.apiKey == "" {
+		return Toolkit{}, errors.New("composio api key is not configured")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/toolkits/"+url.PathEscape(slug), nil)
+	if err != nil {
+		return Toolkit{}, err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		return Toolkit{}, err
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode == http.StatusNotFound {
+		return Toolkit{}, fmt.Errorf("toolkit %q not found in composio", slug)
+	}
+	if res.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return Toolkit{}, fmt.Errorf("composio toolkit lookup failed: %s %s", res.Status, string(raw))
+	}
+
+	var parsed struct {
+		Slug string `json:"slug"`
+		Name string `json:"name"`
+		Logo string `json:"logo"`
+		Meta struct {
+			Logo string `json:"logo"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
+		return Toolkit{}, err
+	}
+
+	out := Toolkit{
+		Slug: slug,
+		Name: strings.TrimSpace(parsed.Name),
+		Logo: strings.TrimSpace(parsed.Logo),
+	}
+	if out.Slug == "" && parsed.Slug != "" {
+		out.Slug = parsed.Slug
+	}
+	if out.Name == "" {
+		out.Name = slug
+	}
+	if out.Logo == "" {
+		out.Logo = strings.TrimSpace(parsed.Meta.Logo)
+	}
+	if out.Logo == "" {
+		out.Logo = LogoURL(slug)
+	}
+
+	c.toolkitMu.Lock()
+	c.toolkitCache[slug] = out
+	c.toolkitMu.Unlock()
+	return out, nil
+}
+
+func (c *Client) ResolveAuthConfigID(ctx context.Context, slug string) (string, error) {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if slug == "googlesuper" && c.googleAuthID != "" {
+		return c.googleAuthID, nil
+	}
+	if c.apiKey == "" {
+		return "", errors.New("composio api key is not configured")
+	}
+
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/auth_configs?toolkit_slug="+url.QueryEscape(slug), nil)
+	if err == nil {
+		getReq.Header.Set("x-api-key", c.apiKey)
+		if getRes, doErr := c.http.Do(getReq); doErr == nil {
+			defer getRes.Body.Close()
+			if getRes.StatusCode < 300 {
+				var list struct {
+					Items []struct {
+						ID string `json:"id"`
+					} `json:"items"`
+				}
+				if decodeErr := json.NewDecoder(getRes.Body).Decode(&list); decodeErr == nil && len(list.Items) > 0 && list.Items[0].ID != "" {
+					return list.Items[0].ID, nil
+				}
+			}
+		}
+	}
+
+	encoded, err := json.Marshal(map[string]any{
+		"toolkit": map[string]string{"slug": slug},
+	})
+	if err != nil {
+		return "", err
+	}
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/auth_configs", bytes.NewReader(encoded))
+	if err != nil {
+		return "", err
+	}
+	postReq.Header.Set("x-api-key", c.apiKey)
+	postReq.Header.Set("Content-Type", "application/json")
+	postRes, err := c.http.Do(postReq)
+	if err != nil {
+		return "", err
+	}
+	defer postRes.Body.Close()
+	if postRes.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(postRes.Body, 4096))
+		return "", fmt.Errorf("composio auth config failed: %s %s", postRes.Status, string(raw))
+	}
+	var created struct {
+		ID         string `json:"id"`
+		AuthConfig struct {
+			ID string `json:"id"`
+		} `json:"auth_config"`
+	}
+	if err := json.NewDecoder(postRes.Body).Decode(&created); err != nil {
+		return "", err
+	}
+	if created.ID != "" {
+		return created.ID, nil
+	}
+	if created.AuthConfig.ID != "" {
+		return created.AuthConfig.ID, nil
+	}
+	return "", errors.New("composio did not return an auth_config id")
+}
+
+func (c *Client) CreateLink(ctx context.Context, authConfigID, userID, callbackURL string) (LinkResult, error) {
+	if c.apiKey == "" {
+		return LinkResult{}, errors.New("composio api key is not configured")
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"auth_config_id": authConfigID,
+		"user_id":        userID,
+		"callback_url":   callbackURL,
+	})
+	if err != nil {
+		return LinkResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/connected_accounts/link", bytes.NewReader(encoded))
+	if err != nil {
+		return LinkResult{}, err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return LinkResult{}, fmt.Errorf("composio connect failed: %s %s", res.Status, string(raw))
+	}
+
+	var parsed struct {
+		ID                 string `json:"id"`
+		ConnectedAccountID string `json:"connected_account_id"`
+		RedirectURL        string `json:"redirect_url"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
+		return LinkResult{}, err
+	}
+	if parsed.RedirectURL == "" {
+		return LinkResult{}, errors.New("composio did not return a redirect_url")
+	}
+	accountID := parsed.ConnectedAccountID
+	if accountID == "" {
+		accountID = parsed.ID
+	}
+	return LinkResult{ConnectedAccountID: accountID, RedirectURL: parsed.RedirectURL}, nil
+}
+
+func (c *Client) WaitForActive(ctx context.Context, userID, slug, accountID string, timeout time.Duration) (bool, error) {
+	if c.apiKey == "" {
+		return true, nil
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		active, err := c.isAccountActive(ctx, userID, slug, accountID)
+		if err == nil && active {
+			return true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+}
+
+func (c *Client) isAccountActive(ctx context.Context, userID, slug, accountID string) (bool, error) {
+	if accountID != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/connected_accounts/"+url.PathEscape(accountID), nil)
+		if err == nil {
+			req.Header.Set("x-api-key", c.apiKey)
+			if res, doErr := c.http.Do(req); doErr == nil {
+				defer res.Body.Close()
+				if res.StatusCode < 300 {
+					var acc ConnectedAccount
+					if json.NewDecoder(res.Body).Decode(&acc) == nil && strings.EqualFold(acc.Status, "ACTIVE") {
+						return true, nil
+					}
+				}
+			}
+		}
+	}
+
+	query := url.Values{}
+	query.Set("statuses", "ACTIVE")
+	if userID != "" {
+		query.Set("user_ids", userID)
+	}
+	if slug != "" {
+		query.Set("toolkit_slugs", slug)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/connected_accounts?"+query.Encode(), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		return false, fmt.Errorf("composio status check failed: %s", res.Status)
+	}
+	var list struct {
+		Items []ConnectedAccount `json:"items"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&list); err != nil {
+		return false, err
+	}
+	return len(list.Items) > 0, nil
+}
+
+func (c *Client) ListTools(ctx context.Context, toolkitSlug string) ([]ToolSpec, error) {
+	if c.apiKey == "" {
+		return nil, errors.New("composio api key is not configured")
+	}
+	query := url.Values{}
+	query.Set("toolkit_slugs", strings.ToLower(strings.TrimSpace(toolkitSlug)))
+	query.Set("limit", "25")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/tools?"+query.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return nil, fmt.Errorf("composio list tools failed: %s %s", res.Status, string(raw))
+	}
+	var list struct {
+		Items []ToolSpec `json:"items"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&list); err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+func (c *Client) ExecuteTool(ctx context.Context, toolSlug, userID string, arguments map[string]any) (string, error) {
+	if c.apiKey == "" {
+		return "", errors.New("composio api key is not configured")
+	}
+	if arguments == nil {
+		arguments = map[string]any{}
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"user_id":   userID,
+		"arguments": arguments,
+	})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/tools/execute/"+url.PathEscape(toolSlug), bytes.NewReader(encoded))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 16384))
+	if res.StatusCode >= 300 {
+		return "", fmt.Errorf("composio execute failed: %s %s", res.Status, string(raw))
+	}
+	return string(raw), nil
+}
+
+func (c *Client) EnableTrigger(ctx context.Context, triggerSlug, connectedAccountID, userID string, config map[string]any) (string, error) {
+	if c.apiKey == "" {
+		return "", errors.New("composio api key is not configured")
+	}
+	if config == nil {
+		config = map[string]any{}
+	}
+	body := map[string]any{
+		"trigger_config": config,
+	}
+	if connectedAccountID != "" {
+		body["connected_account_id"] = connectedAccountID
+	}
+	if userID != "" {
+		body["user_id"] = userID
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	endpoint := fmt.Sprintf("%s/triggers_types/%s/instances", c.baseURL, url.PathEscape(triggerSlug))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	if res.StatusCode >= 300 {
+		return "", fmt.Errorf("composio trigger enable failed: %s %s", res.Status, string(raw))
+	}
+	var parsed struct {
+		ID         string `json:"id"`
+		TriggerID  string `json:"trigger_id"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil {
+		if parsed.TriggerID != "" {
+			return parsed.TriggerID, nil
+		}
+		return parsed.ID, nil
+	}
+	return "", nil
+}

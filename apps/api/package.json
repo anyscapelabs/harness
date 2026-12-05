@@ -1,0 +1,11 @@
+{
+  "name": "@argus/api",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "go run ./cmd/api",
+    "build": "go build -o bin/api ./cmd/api",
+    "start": "./bin/api",
+    "lint": "go vet ./..."
+  }
+}

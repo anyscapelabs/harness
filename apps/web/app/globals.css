@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+
+  --foreground: #000000;
+
+  --bg-primary: #fff7eb;
+  --bg-secondary: #fffdf8;
+  --bg-tertiary: #f7ecdb;
+  --bg-quaternary: #efe1cc;
+
+  --text-primary: #000000;
+  --text-secondary: #363636;
+  --text-tertiary: #5a5a5a;
+  --text-subtle: #6b6b6b;
+
+  --accent-primary: #2563eb;
+  --accent-blue: #2563eb;
+  --accent-purple: #7c3aed;
+  --accent-yellow: #d9a400;
+  --accent-green: #15803d;
+  --accent-danger: #dc2626;
+}
+
+.dark {
+  color-scheme: dark;
+
+  --foreground: #ffffff;
+
+  --bg-primary: #121212;
+  --bg-secondary: #161616;
+  --bg-tertiary: #222222;
+  --bg-quaternary: #262626;
+
+  --text-primary: #ffffff;
+  --text-secondary: #c7c7c7;
+  --text-tertiary: #a3a3a3;
+  --text-subtle: #9a9a9a;
+
+  --accent-primary: #60a5fa;
+  --accent-blue: #60a5fa;
+  --accent-purple: #a78bfa;
+  --accent-yellow: #facc15;
+  --accent-green: #4ade80;
+  --accent-danger: #f87171;
+}
+
+@theme inline {
+  --color-background: var(--bg-primary);
+  --color-foreground: var(--foreground);
+
+  --color-accent-primary: var(--accent-primary);
+  --color-accent-blue: var(--accent-blue);
+  --color-accent-purple: var(--accent-purple);
+  --color-accent-yellow: var(--accent-yellow);
+  --color-accent-green: var(--accent-green);
+  --color-accent-danger: var(--accent-danger);
+
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@utility bg-primary {
+  background-color: var(--bg-primary);
+}
+
+@utility bg-secondary {
+  background-color: var(--bg-secondary);
+}
+
+@utility bg-tertiary {
+  background-color: var(--bg-tertiary);
+}
+
+@utility bg-quaternary {
+  background-color: var(--bg-quaternary);
+}
+
+@utility text-primary {
+  color: var(--text-primary);
+}
+
+@utility text-secondary {
+  color: var(--text-secondary);
+}
+
+@utility text-tertiary {
+  color: var(--text-tertiary);
+}
+
+@utility text-subtle {
+  color: var(--text-subtle);
+}
+
+body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+}
+
+@keyframes ios-spinner-fade {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.15;
+  }
+}
