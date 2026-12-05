@@ -140,6 +140,7 @@ jobs:
           echo "api_public_ip=$PUBLIC_IP" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upsert API DNS
+        continue-on-error: true
         if: env.CLOUDFLARE_API_TOKEN != ''
         run: |
           PUBLIC_IP=$(aws ec2 describe-instances \
