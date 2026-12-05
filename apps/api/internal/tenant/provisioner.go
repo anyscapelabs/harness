@@ -370,6 +370,7 @@ func migrate(db *sql.DB) error {
 			request_id TEXT NOT NULL DEFAULT '',
 			model TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_routines_due ON routines(status, next_run_at)`,
@@ -394,6 +395,15 @@ func migrate(db *sql.DB) error {
 	}
 	if !hasActivity {
 		if _, err := db.Exec(`ALTER TABLE thread_state ADD COLUMN activity TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	hasUsageError, err := hasColumn(db, "token_usage_events", "error")
+	if err != nil {
+		return err
+	}
+	if !hasUsageError {
+		if _, err := db.Exec(`ALTER TABLE token_usage_events ADD COLUMN error TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}

@@ -4,9 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
+
+	"argus-harness/apps/api/internal/id"
 )
 
 const (
@@ -26,6 +27,7 @@ type ModelUsage struct {
 	RequestID        string
 	Model            string
 	Status           string
+	Error            string
 }
 
 type TokenUsage struct {
@@ -60,7 +62,7 @@ func UsageTimezone(ctx context.Context, db *sql.DB, userID string) *time.Locatio
 
 func EnsureUsageAnchor(ctx context.Context, db *sql.DB, now time.Time, loc *time.Location) error {
 	_, err := db.ExecContext(ctx, `
-		INSERT INTO token_usage_state (id, daily_anchor_at, monthly_anchor_at, daily_tokens, monthly_tokens, first_usage_at, updated_at)
+		INSERT OR IGNORE INTO token_usage_state (id, daily_anchor_at, monthly_anchor_at, daily_tokens, monthly_tokens, first_usage_at, updated_at)
 		VALUES ('default', '', '', 0, 0, '', ?)`, now.In(loc).Format(time.RFC3339Nano))
 	return err
 }
@@ -75,12 +77,7 @@ func AdvanceUsageCycles(ctx context.Context, db *sql.DB, now time.Time, loc *tim
 	}
 	local := now.In(loc)
 	if strings.TrimSpace(firstUsage) == "" {
-		firstUsage = local.Format(time.RFC3339Nano)
-		dailyAnchor = firstUsage
-		monthlyAnchor = firstUsage
-		if _, err := db.ExecContext(ctx, `UPDATE token_usage_state SET first_usage_at=?, daily_anchor_at=?, monthly_anchor_at=? WHERE id='default'`, firstUsage, dailyAnchor, monthlyAnchor); err != nil {
-			return err
-		}
+		return nil
 	}
 	first, err := time.ParseInLocation(time.RFC3339Nano, firstUsage, loc)
 	if err != nil {
@@ -110,13 +107,16 @@ func AdvanceUsageCycles(ctx context.Context, db *sql.DB, now time.Time, loc *tim
 	if err != nil {
 		lastMonthly = first
 	}
-	for {
-		next := addMonthClamped(lastMonthly, loc)
+	latest := lastMonthly
+	for months := 1; ; months++ {
+		next := addMonthsFrom(first, months, loc)
 		if local.Before(next) {
 			break
 		}
-		lastMonthly = next
-		if _, err := db.ExecContext(ctx, `UPDATE token_usage_state SET monthly_anchor_at=?, monthly_tokens=0, updated_at=? WHERE id='default'`, lastMonthly.Format(time.RFC3339Nano), local.Format(time.RFC3339Nano)); err != nil {
+		latest = next
+	}
+	if latest.After(lastMonthly) {
+		if _, err := db.ExecContext(ctx, `UPDATE token_usage_state SET monthly_anchor_at=?, monthly_tokens=0, updated_at=? WHERE id='default'`, latest.Format(time.RFC3339Nano), local.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
 	}
@@ -127,6 +127,19 @@ func nextDaily(anchor, first time.Time, loc *time.Location) time.Time {
 	year, month, day := anchor.In(loc).Date()
 	hour, minute, second := first.In(loc).Clock()
 	return time.Date(year, month, day+1, hour, minute, second, first.Nanosecond(), loc)
+}
+
+func addMonthsFrom(first time.Time, months int, loc *time.Location) time.Time {
+	local := first.In(loc)
+	year, month := local.Year(), int(local.Month())+months
+	year += (month - 1) / 12
+	month = (month-1)%12 + 1
+	day := local.Day()
+	last := time.Date(year, time.Month(month+1), 0, 0, 0, 0, 0, loc).Day()
+	if day > last {
+		day = last
+	}
+	return time.Date(year, time.Month(month), day, local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), loc)
 }
 
 func addMonthClamped(t time.Time, loc *time.Location) time.Time {
@@ -144,23 +157,35 @@ func addMonthClamped(t time.Time, loc *time.Location) time.Time {
 	return time.Date(year, time.Month(month), day, local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), loc)
 }
 
-func CanUseModelTokens(ctx context.Context, db *sql.DB, want int64) (bool, error) {
+func RemainingModelTokens(ctx context.Context, db *sql.DB) (int64, error) {
 	loc, err := tenantUsageLocation(ctx, db)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	now := time.Now()
 	if err := EnsureUsageAnchor(ctx, db, now, loc); err != nil {
-		return false, err
+		return 0, err
 	}
 	if err := AdvanceUsageCycles(ctx, db, now, loc); err != nil {
-		return false, err
+		return 0, err
 	}
 	var daily, monthly int64
 	if err := db.QueryRowContext(ctx, `SELECT daily_tokens, monthly_tokens FROM token_usage_state WHERE id='default'`).Scan(&daily, &monthly); err != nil {
+		return 0, err
+	}
+	remaining := min64(DailyTokenLimit-daily, MonthlyTokenLimit-monthly)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining, nil
+}
+
+func CanUseModelTokens(ctx context.Context, db *sql.DB, want int64) (bool, error) {
+	remaining, err := RemainingModelTokens(ctx, db)
+	if err != nil {
 		return false, err
 	}
-	return daily+want <= DailyTokenLimit && monthly+want <= MonthlyTokenLimit, nil
+	return want <= remaining, nil
 }
 
 func RecordModelUsage(ctx context.Context, db *sql.DB, usage ModelUsage) error {
@@ -176,17 +201,27 @@ func RecordModelUsage(ctx context.Context, db *sql.DB, usage ModelUsage) error {
 	if err := EnsureUsageAnchor(ctx, db, now, loc); err != nil {
 		return err
 	}
+	var firstUsage string
+	if err := db.QueryRowContext(ctx, `SELECT first_usage_at FROM token_usage_state WHERE id='default'`).Scan(&firstUsage); err != nil {
+		return err
+	}
+	if strings.TrimSpace(firstUsage) == "" {
+		firstUsage = now.In(loc).Format(time.RFC3339Nano)
+		if _, err := db.ExecContext(ctx, `UPDATE token_usage_state SET first_usage_at=?, daily_anchor_at=?, monthly_anchor_at=? WHERE id='default'`, firstUsage, firstUsage, firstUsage); err != nil {
+			return err
+		}
+	}
 	if err := AdvanceUsageCycles(ctx, db, now, loc); err != nil {
 		return err
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE token_usage_state SET daily_tokens=daily_tokens+?, monthly_tokens=monthly_tokens+?, updated_at=? WHERE id='default'`, tokens, tokens, now.In(loc).Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
-	var seq int64
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(1) FROM token_usage_events`).Scan(&seq); err != nil {
-		return err
-	}
-	_, err = db.ExecContext(ctx, `INSERT INTO token_usage_events (id, prompt_tokens, completion_tokens, total_tokens, cached_tokens, estimated, request_id, model, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, fmt.Sprintf("usage_%d_%d", now.UnixNano(), seq), usage.PromptTokens, usage.CompletionTokens, tokens, usage.CachedTokens, usage.Estimated, usage.RequestID, usage.Model, usage.Status, now.In(loc).Format(time.RFC3339Nano))
+	return LogModelUsageEvent(ctx, db, usage, now.In(loc))
+}
+
+func LogModelUsageEvent(ctx context.Context, db *sql.DB, usage ModelUsage, at time.Time) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO token_usage_events (id, prompt_tokens, completion_tokens, total_tokens, cached_tokens, estimated, request_id, model, status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id.New("usage"), usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, usage.CachedTokens, usage.Estimated, usage.RequestID, usage.Model, usage.Status, usage.Error, at.Format(time.RFC3339Nano))
 	return err
 }
 
@@ -218,8 +253,13 @@ func ReadTokenUsage(ctx context.Context, db *sql.DB, userID string) (TokenUsage,
 		if anchor, err := time.ParseInLocation(time.RFC3339Nano, dailyAnchor, loc); err == nil {
 			u.DailyResetAt = nextDaily(anchor, first, loc).Format(time.RFC3339)
 		}
-		if monthly, err := time.ParseInLocation(time.RFC3339Nano, monthlyAnchor, loc); err == nil {
-			u.MonthlyResetAt = addMonthClamped(monthly, loc).Format(time.RFC3339)
+		_ = monthlyAnchor
+		for months := 1; ; months++ {
+			next := addMonthsFrom(first, months, loc)
+			if next.After(now.In(loc)) {
+				u.MonthlyResetAt = next.Format(time.RFC3339)
+				break
+			}
 		}
 	}
 	if u.DailyResetAt == "" {
@@ -251,6 +291,13 @@ func percent(used, limit int64) float64 {
 		return 100
 	}
 	return value
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func max64(a, b int64) int64 {

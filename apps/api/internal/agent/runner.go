@@ -237,26 +237,36 @@ func (r *Runner) Run(ctx context.Context, db *sql.DB, input RunInput) (string, e
 }
 
 func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessage, tools []map[string]any) (chatMessage, error) {
-	if db != nil {
-		allowed, err := tenant.CanUseModelTokens(ctx, db, 1)
-		if err != nil {
-			return chatMessage{}, fmt.Errorf("check token quota: %w", err)
-		}
-		if !allowed {
-			return chatMessage{}, tenant.ErrTokenQuotaExceeded
-		}
-	}
 	withActivity := append([]chatMessage(nil), messages...)
 	if len(withActivity) > 0 && withActivity[0].Role == "system" {
 		system, _ := withActivity[0].Content.(string)
 		withActivity[0].Content = system + "\n\nProtocol: every response MUST be a JSON object with two fields: \"activity\" and \"reply\". \"activity\" is a short, truthful, user-visible live status describing exactly what you are doing right now (for example \"Reading the invoice details\", \"Checking your calendar\", \"Preparing the email draft\"). Never invent work. \"reply\" is your normal assistant text. When using tools, put the normal acknowledgment in \"reply\" and make \"activity\" specific to the work. When the final answer is ready, set \"activity\" to a short truthful status such as \"Finishing up\". Do not put tool-call markup inside \"reply\". Return only the JSON object."
 	}
-	payload, err := json.Marshal(map[string]any{
+	var maxTokens int64
+	if db != nil {
+		remaining, err := tenant.RemainingModelTokens(ctx, db)
+		if err != nil {
+			return chatMessage{}, fmt.Errorf("check token quota: %w", err)
+		}
+		estimated := int64(estimateRequestTokens(withActivity, tools))
+		if estimated >= remaining {
+			return chatMessage{}, tenant.ErrTokenQuotaExceeded
+		}
+		maxTokens = remaining - estimated
+		if maxTokens > 8192 {
+			maxTokens = 8192
+		}
+	}
+	payloadMap := map[string]any{
 		"model":    r.model,
 		"stream":   false,
 		"messages": withActivity,
 		"tools":    tools,
-	})
+	}
+	if maxTokens > 0 {
+		payloadMap["max_tokens"] = maxTokens
+	}
+	payload, err := json.Marshal(payloadMap)
 	if err != nil {
 		return chatMessage{}, err
 	}
@@ -270,13 +280,16 @@ func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessag
 
 	res, err := r.http.Do(req)
 	if err != nil {
+		logModelFailure(ctx, db, r.model, "", err)
 		return chatMessage{}, err
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return chatMessage{}, fmt.Errorf("llm request failed: %s %s", res.Status, string(raw))
+		requestErr := fmt.Errorf("llm request failed: %s %s", res.Status, string(raw))
+		logModelFailure(ctx, db, r.model, res.Header.Get("X-Request-ID"), requestErr)
+		return chatMessage{}, requestErr
 	}
 
 	var parsed struct {
@@ -290,14 +303,23 @@ func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessag
 		Usage modelUsage `json:"usage"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
+		logModelFailure(ctx, db, r.model, res.Header.Get("X-Request-ID"), err)
 		return chatMessage{}, err
 	}
 	if len(parsed.Choices) == 0 {
-		return chatMessage{}, errors.New("llm returned no choices")
+		err := errors.New("llm returned no choices")
+		logModelFailure(ctx, db, r.model, res.Header.Get("X-Request-ID"), err)
+		return chatMessage{}, err
 	}
 	if db != nil {
-		prompt := parsed.Usage.PromptTokens + parsed.Usage.InputTokens
-		completion := parsed.Usage.CompletionTokens + parsed.Usage.OutputTokens
+		prompt := parsed.Usage.PromptTokens
+		if prompt == 0 {
+			prompt = parsed.Usage.InputTokens
+		}
+		completion := parsed.Usage.CompletionTokens
+		if completion == 0 {
+			completion = parsed.Usage.OutputTokens
+		}
 		total := parsed.Usage.TotalTokens
 		if total == 0 {
 			total = prompt + completion
@@ -316,7 +338,7 @@ func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessag
 			CompletionTokens: int64(completion),
 			TotalTokens:      int64(total),
 			ReportedTotal:    int64(reportedTotal),
-			CachedTokens:     int64(parsed.Usage.PromptTokensDetails.CachedTokens + parsed.Usage.InputTokensDetails.CachedTokens),
+			CachedTokens:     int64(maxInt(parsed.Usage.PromptTokensDetails.CachedTokens, parsed.Usage.InputTokensDetails.CachedTokens)),
 			Estimated:        reportedTotal == 0,
 			RequestID:        res.Header.Get("X-Request-ID"),
 			Model:            r.model,
@@ -328,7 +350,7 @@ func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessag
 	msg := parsed.Choices[0].Message
 	rawContent := strings.TrimSpace(msg.Content)
 	var model modelReply
-	if rawContent != "" && json.Unmarshal([]byte(rawContent), &model) == nil {
+	if rawContent != "" && json.Unmarshal([]byte(rawContent), &model) == nil && (model.Reply != "" || model.Activity != "" || len(model.ToolCalls) > 0) {
 		if model.Activity != "" {
 			updateActivity(ctx, db, model.Activity)
 		}
@@ -344,6 +366,33 @@ func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessag
 	}, nil
 }
 
+func estimateRequestTokens(messages []chatMessage, tools []map[string]any) int {
+	total := estimateContentTokens(messages)
+	if encoded, err := json.Marshal(tools); err == nil {
+		total += len(encoded) / 4
+	}
+	return total
+}
+
+func logModelFailure(ctx context.Context, db *sql.DB, model, requestID string, err error) {
+	if db == nil || err == nil {
+		return
+	}
+	_ = tenant.LogModelUsageEvent(ctx, db, tenant.ModelUsage{
+		Model:     model,
+		RequestID: requestID,
+		Status:    "error",
+		Error:     err.Error(),
+	}, time.Now())
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func estimateContentTokens(messages []chatMessage) int {
 	var b strings.Builder
 	for _, msg := range messages {
@@ -353,7 +402,7 @@ func estimateContentTokens(messages []chatMessage) int {
 	return len(b.String()) / 4
 }
 
-func (r *Runner) Summarize(ctx context.Context, previousSummary string, older []tenant.ChatMessage) (string, error) {
+func (r *Runner) Summarize(ctx context.Context, db *sql.DB, previousSummary string, older []tenant.ChatMessage) (string, error) {
 	if r.apiKey == "" || len(older) == 0 {
 		return previousSummary, nil
 	}
@@ -373,7 +422,7 @@ func (r *Runner) Summarize(ctx context.Context, previousSummary string, older []
 		b.WriteString(msg.Content)
 		b.WriteString("\n")
 	}
-	choice, err := r.complete(ctx, nil, []chatMessage{
+	choice, err := r.complete(ctx, db, []chatMessage{
 		{
 			Role:    "system",
 			Content: `Compress the conversation into a concise, factual summary (under 180 words) preserving user preferences, customers, finances, catalogs, connected apps, and open tasks. Return a JSON object {"activity":"Summarizing earlier conversation","reply":"summary"}; no markdown.`,

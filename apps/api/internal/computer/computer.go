@@ -419,7 +419,7 @@ func (c *Computer) prepareContext(ctx context.Context, db tenant.SQLDB, tenantID
 		}
 		if cut > 0 && cut < len(unsummarized) {
 			older := unsummarized[:cut]
-			if nextSummary, sumErr := c.agent.Summarize(ctx, state.Summary, older); sumErr == nil && nextSummary != "" {
+			if nextSummary, sumErr := c.agent.Summarize(ctx, db, state.Summary, older); sumErr == nil && nextSummary != "" {
 				state.Summary = nextSummary
 				state.SummarizedUntil = older[len(older)-1].CreatedAt
 				state.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
