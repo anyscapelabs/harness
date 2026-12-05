@@ -92,7 +92,7 @@ jobs:
           systemctl enable argus-api
           systemctl restart argus-api
           systemctl reload nginx || systemctl restart nginx
-          for _ in $(seq 1 15); do
+          for i in $(seq 1 15); do
             curl -fsS http://127.0.0.1:8080/v1/health && break
             sleep 2
           done
