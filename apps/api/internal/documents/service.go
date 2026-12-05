@@ -66,7 +66,7 @@ Skill: Quotation Design & Creation
 2. Check if the business logo is set in your context (business_logo_url). If it is empty, ask the user to upload or send their business logo before generating the final quote PDF.
 3. Compute exact line-item amounts, subtotal, tax, and total in the business currency.
 4. Call create_document_pdf with kind="quote", clear itemized descriptions, customer details, valid-until/due date, and note.
-5. After creating the PDF, present it clearly. Never send it externally without approval unless the send_message permission is set to never_ask.
+5. After creating the PDF, present it clearly. To email it, call draft_email with the PDF link in the body; the user reviews and sends it. Never call execute_composio_tool to send email.
 `), nil
 	case "receipt", "invoice":
 		return strings.TrimSpace(`
@@ -74,7 +74,7 @@ Skill: Receipt & Invoice Design
 1. Check customer and payment details from memory (search_memory) and Google Sheets pricing if needed.
 2. Check if business_logo_url is set in your context; if missing, ask the user for their logo first.
 3. Call create_document_pdf with kind="receipt" (or "invoice"), itemized lines, payment method/reference in note, and exact totals.
-4. Never send externally without approval unless send_message is set to never_ask.
+4. To email it, call draft_email with the PDF link in the body; the user reviews and sends it. Never call execute_composio_tool to send email.
 `), nil
 	default:
 		return "", fmt.Errorf("unknown skill %q (available: quotation, receipt)", name)

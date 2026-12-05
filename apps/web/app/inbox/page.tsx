@@ -1,3 +1,5 @@
+import InboxClient from "./inbox-client";
+
 export default function InboxPage() {
-  return <main className="flex flex-1 flex-col p-4" />;
+  return <InboxClient />;
 }

@@ -21,6 +21,17 @@ type BusinessInput = {
   flow: string;
 };
 
+type ContactInput = {
+  phone: string;
+  whatsapp: string;
+  callConsent: boolean;
+  whatsappConsent: boolean;
+  timezone: string;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  flow: string;
+};
+
 export function useOnboardingAbout() {
   const { getToken } = useAuth({ treatPendingAsSignedOut: false });
   return useMutation({
@@ -77,6 +88,29 @@ export function useOnboardingComplete() {
         prev ? { ...prev, next_path: result.next_path } : prev,
       );
       void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
+    },
+  });
+}
+
+export function useOnboardingContact() {
+  const { getToken } = useAuth({ treatPendingAsSignedOut: false });
+  return useMutation({
+    mutationFn: async (input: ContactInput) => {
+      const token = await getToken();
+      return apiRequest<OnboardingResponse>("/v1/onboarding/contact", {
+        method: "POST",
+        token,
+        body: JSON.stringify({
+          phone: input.phone,
+          whatsapp: input.whatsapp,
+          call_consent: input.callConsent,
+          whatsapp_consent: input.whatsappConsent,
+          timezone: input.timezone,
+          quiet_hours_start: input.quietHoursStart,
+          quiet_hours_end: input.quietHoursEnd,
+          flow: input.flow,
+        }),
+      });
     },
   });
 }

@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"argus-harness/apps/api/internal/agent"
 	"argus-harness/apps/api/internal/composio"
 	"argus-harness/apps/api/internal/computer"
+	"argus-harness/apps/api/internal/contact"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/memory"
+	"argus-harness/apps/api/internal/schedule"
 	"argus-harness/apps/api/internal/storage"
 	"argus-harness/apps/api/internal/store"
 	"argus-harness/apps/api/internal/tenant"
@@ -28,13 +31,20 @@ type Service struct {
 	r2       *storage.R2
 	agent    *agent.Runner
 	computer *computer.Computer
+	contact  *contact.Service
 	triggers *triggers.Service
+
+	draftMu      sync.Mutex
+	draftSending map[string]struct{}
+	waMu         sync.Mutex
+	waSending    map[string]struct{}
 }
 
 type StateResult struct {
 	AgentOnboarding bool                 `json:"agent_onboarding"`
 	JustSeeded      bool                 `json:"just_seeded"`
 	JobActive       bool                 `json:"job_active"`
+	Activity        string               `json:"activity,omitempty"`
 	FirstName       string               `json:"first_name"`
 	BusinessName    string               `json:"business_name"`
 	Messages        []tenant.ChatMessage `json:"messages"`
@@ -47,7 +57,7 @@ type ConnectResult struct {
 	AuthURL  string `json:"auth_url,omitempty"`
 }
 
-func NewService(control *store.Store, tenants *tenant.Provisioner, composioClient *composio.Client, memoryService *memory.Service, r2 *storage.R2, runner *agent.Runner, comp *computer.Computer, trig *triggers.Service) *Service {
+func NewService(control *store.Store, tenants *tenant.Provisioner, composioClient *composio.Client, memoryService *memory.Service, r2 *storage.R2, runner *agent.Runner, comp *computer.Computer, contactService *contact.Service, trig *triggers.Service) *Service {
 	return &Service{
 		store:    control,
 		tenants:  tenants,
@@ -56,6 +66,7 @@ func NewService(control *store.Store, tenants *tenant.Provisioner, composioClien
 		r2:       r2,
 		agent:    runner,
 		computer: comp,
+		contact:  contactService,
 		triggers: trig,
 	}
 }
@@ -100,11 +111,20 @@ func (s *Service) State(ctx context.Context, clerkUserID string) (StateResult, e
 		return StateResult{}, err
 	}
 	jobActive, _ := s.store.HasActiveJob(ctx, user.TenantID)
+	activity := ""
+	if jobActive {
+		threadState, _ := tenant.ReadThreadState(ctx, db)
+		activity = strings.TrimSpace(threadState.Activity)
+		if activity == "" {
+			activity = "Thinking"
+		}
+	}
 
 	return StateResult{
 		AgentOnboarding: profile.AgentOnboarding,
 		JustSeeded:      justSeeded,
 		JobActive:       jobActive,
+		Activity:        activity,
 		FirstName:       profile.FirstName,
 		BusinessName:    profile.BusinessName,
 		Messages:        visibleMessages(messages),
@@ -419,6 +439,225 @@ func (s *Service) SendMessage(ctx context.Context, clerkUserID, content string) 
 	}, nil
 }
 
+func (s *Service) ListInbox(ctx context.Context, clerkUserID, filter string) ([]tenant.InboxItem, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return tenant.ListInboxItems(ctx, db, filter)
+}
+
+func (s *Service) InboxAction(ctx context.Context, clerkUserID, itemID, action string) ([]tenant.InboxItem, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	item, err := tenant.ReadInboxItem(ctx, db, itemID)
+	if err != nil {
+		return nil, err
+	}
+	switch action {
+	case "done", "dismissed":
+		if err := tenant.UpdateInboxStatus(ctx, db, itemID, action); err != nil {
+			return nil, err
+		}
+	case "ask":
+		content := fmt.Sprintf("Inbox task: %s. %s Please handle it and close it when done.", item.Title, item.Body)
+		if err := tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+			ID:        id.New("msg"),
+			Role:      "user",
+			Kind:      "text",
+			Content:   content,
+			CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		}); err != nil {
+			return nil, err
+		}
+		if err := tenant.UpdateInboxStatus(ctx, db, itemID, "in_progress"); err != nil {
+			return nil, err
+		}
+		jobPayload, _ := json.Marshal(map[string]string{"content": content})
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if err := s.store.EnqueueJob(ctx, store.AgentJob{
+			ID:          id.New("job"),
+			TenantID:    user.TenantID,
+			ClerkUserID: user.ClerkUserID,
+			UserID:      user.ID,
+			Source:      "chat",
+			Payload:     string(jobPayload),
+			Status:      "queued",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}); err != nil {
+			return nil, err
+		}
+		s.computer.Wake()
+	default:
+		return nil, errors.New("action must be ask, done, or dismissed")
+	}
+	return tenant.ListInboxItems(ctx, db, "all")
+}
+
+func (s *Service) ListRoutines(ctx context.Context, clerkUserID string) ([]tenant.Routine, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return tenant.ListRoutines(ctx, db)
+}
+
+func (s *Service) SetRoutineStatus(ctx context.Context, clerkUserID, routineID, status string) ([]tenant.Routine, error) {
+	if status != "active" && status != "paused" {
+		return nil, errors.New("status must be active or paused")
+	}
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	routine, err := tenant.ReadRoutine(ctx, db, routineID)
+	if err != nil {
+		return nil, err
+	}
+	if status == "active" {
+		loc, locErr := time.LoadLocation(routine.Timezone)
+		if locErr != nil {
+			loc = time.UTC
+		}
+		next, nextErr := schedule.Next(routine.Cron, time.Now(), loc)
+		if nextErr != nil {
+			return nil, nextErr
+		}
+		if err := tenant.UpdateRoutineNextRun(ctx, db, routineID, next.Format(time.RFC3339Nano)); err != nil {
+			return nil, err
+		}
+	}
+	if err := tenant.UpdateRoutineStatus(ctx, db, routineID, status); err != nil {
+		return nil, err
+	}
+	return tenant.ListRoutines(ctx, db)
+}
+
+func (s *Service) RunRoutine(ctx context.Context, clerkUserID, routineID string) ([]tenant.Routine, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if _, err := tenant.ReadRoutine(ctx, db, routineID); err != nil {
+		return nil, err
+	}
+	payload, _ := json.Marshal(map[string]string{"routine_id": routineID})
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := s.store.EnqueueJob(ctx, store.AgentJob{
+		ID:          id.New("job"),
+		TenantID:    user.TenantID,
+		ClerkUserID: user.ClerkUserID,
+		UserID:      user.ID,
+		Source:      "routine",
+		Payload:     string(payload),
+		Status:      "queued",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		return nil, err
+	}
+	s.computer.Wake()
+	return tenant.ListRoutines(ctx, db)
+}
+
+func (s *Service) DeleteRoutine(ctx context.Context, clerkUserID, routineID string) ([]tenant.Routine, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if err := tenant.DeleteRoutine(ctx, db, routineID); err != nil {
+		return nil, err
+	}
+	return tenant.ListRoutines(ctx, db)
+}
+
+type RoutineInput struct {
+	Title        string `json:"title"`
+	Instructions string `json:"instructions"`
+	Cron         string `json:"cron"`
+	Schedule     string `json:"schedule"`
+	Timezone     string `json:"timezone"`
+}
+
+func (s *Service) CreateRoutine(ctx context.Context, clerkUserID string, input RoutineInput) ([]tenant.Routine, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	profile, _ := tenant.ReadOnboarding(ctx, db, user.ID)
+	input.Title = strings.TrimSpace(input.Title)
+	input.Instructions = strings.TrimSpace(input.Instructions)
+	input.Cron = strings.TrimSpace(input.Cron)
+	if input.Title == "" || input.Instructions == "" || input.Cron == "" {
+		return nil, errors.New("title, instructions, and cron are required")
+	}
+	if input.Timezone == "" {
+		input.Timezone = profile.Timezone
+	}
+	if input.Timezone == "" {
+		input.Timezone = "Africa/Johannesburg"
+	}
+	loc, locErr := time.LoadLocation(input.Timezone)
+	if locErr != nil {
+		return nil, errors.New("invalid timezone")
+	}
+	next, nextErr := schedule.Next(input.Cron, time.Now(), loc)
+	if nextErr != nil {
+		return nil, nextErr
+	}
+	if err := tenant.InsertRoutine(ctx, db, tenant.Routine{
+		ID:           id.New("routine"),
+		Title:        input.Title,
+		Instructions: input.Instructions,
+		Schedule:     strings.TrimSpace(input.Schedule),
+		Cron:         input.Cron,
+		Timezone:     input.Timezone,
+		Status:       "active",
+		NextRunAt:    next.Format(time.RFC3339Nano),
+	}); err != nil {
+		return nil, err
+	}
+	return tenant.ListRoutines(ctx, db)
+}
+
 func (s *Service) ListPermissions(ctx context.Context, clerkUserID string) ([]tenant.ToolPermission, error) {
 	user, err := s.store.UserByClerkID(ctx, clerkUserID)
 	if err != nil {
@@ -498,6 +737,12 @@ func (s *Service) ResolveApproval(ctx context.Context, clerkUserID, approvalID, 
 	if approval.Status != "pending" {
 		return StateResult{}, errors.New("approval already resolved")
 	}
+	if decision == "approve" && composio.IsEmailSendTool(approval.ToolSlug) {
+		return StateResult{}, errors.New("email must be sent from a draft card; ask Argus to prepare the email again")
+	}
+	if decision == "approve" && composio.IsWhatsAppTool(approval.ToolSlug) {
+		return StateResult{}, errors.New("WhatsApp messages must be sent from a draft card; ask Argus to prepare the message again")
+	}
 
 	status := "declined"
 	if decision == "approve" {
@@ -557,6 +802,287 @@ func (s *Service) ResolveApproval(ctx context.Context, clerkUserID, approvalID, 
 		Messages:        visibleMessages(finalMessages),
 		Integrations:    integrations,
 	}, nil
+}
+
+type SendDraftInput struct {
+	To      string `json:"to"`
+	Subject string `json:"subject"`
+	Body    string `json:"body"`
+	CC      string `json:"cc"`
+	BCC     string `json:"bcc"`
+}
+
+type draftReplyPayload struct {
+	DraftID  string `json:"draft_id"`
+	To       string `json:"to"`
+	Subject  string `json:"subject"`
+	Body     string `json:"body"`
+	CC       string `json:"cc,omitempty"`
+	BCC      string `json:"bcc,omitempty"`
+	ToolSlug string `json:"tool_slug,omitempty"`
+	Status   string `json:"status"`
+	Error    string `json:"error,omitempty"`
+}
+
+func (s *Service) SendDraft(ctx context.Context, clerkUserID, draftID string, input SendDraftInput) (StateResult, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return StateResult{}, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return StateResult{}, err
+	}
+	defer db.Close()
+
+	messages, err := tenant.ListChatMessages(ctx, db)
+	if err != nil {
+		return StateResult{}, err
+	}
+	var draftMsg tenant.ChatMessage
+	found := false
+	for _, msg := range messages {
+		if msg.ID == draftID {
+			draftMsg = msg
+			found = true
+			break
+		}
+	}
+	if !found || draftMsg.Kind != "draft_reply_card" {
+		return StateResult{}, errors.New("email draft not found")
+	}
+
+	s.draftMu.Lock()
+	if s.draftSending == nil {
+		s.draftSending = make(map[string]struct{})
+	}
+	if _, busy := s.draftSending[draftID]; busy {
+		s.draftMu.Unlock()
+		return StateResult{}, errors.New("email draft is already sending")
+	}
+	s.draftSending[draftID] = struct{}{}
+	s.draftMu.Unlock()
+	defer func() {
+		s.draftMu.Lock()
+		delete(s.draftSending, draftID)
+		s.draftMu.Unlock()
+	}()
+
+	var draft draftReplyPayload
+	if err := json.Unmarshal([]byte(draftMsg.Payload), &draft); err != nil {
+		return StateResult{}, errors.New("email draft is invalid")
+	}
+	if draft.Status == "sent" {
+		return StateResult{}, errors.New("email draft was already sent")
+	}
+	if !s.composio.Configured() {
+		return StateResult{}, errors.New("composio api key is not configured")
+	}
+
+	if strings.TrimSpace(input.To) != "" {
+		draft.To = strings.TrimSpace(input.To)
+	}
+	if strings.TrimSpace(input.Subject) != "" {
+		draft.Subject = strings.TrimSpace(input.Subject)
+	}
+	if strings.TrimSpace(input.Body) != "" {
+		draft.Body = input.Body
+	}
+	draft.CC = strings.TrimSpace(input.CC)
+	draft.BCC = strings.TrimSpace(input.BCC)
+
+	if draft.To == "" || draft.Subject == "" || strings.TrimSpace(draft.Body) == "" {
+		return StateResult{}, errors.New("to, subject, and body are required")
+	}
+
+	integrations, _ := tenant.ListIntegrations(ctx, db)
+	providers := make([]string, 0, len(integrations))
+	for _, item := range integrations {
+		if item.Status == "connected" {
+			providers = append(providers, item.Provider)
+		}
+	}
+	toolSlug := composio.SendEmailToolFor(providers)
+	draft.ToolSlug = toolSlug
+
+	draft.Status = "sending"
+	draft.Error = ""
+	if encoded, mErr := json.Marshal(draft); mErr == nil {
+		_ = tenant.UpdateChatMessagePayload(ctx, db, draftMsg.ID, string(encoded))
+	}
+
+	out, execErr := s.composio.ExecuteTool(ctx, toolSlug, user.ID, composio.BuildEmailArguments(
+		draft.To,
+		draft.Subject,
+		draft.Body,
+		draft.CC,
+		draft.BCC,
+	))
+	if execErr != nil {
+		draft.Status = "failed"
+		draft.Error = execErr.Error()
+		out = fmt.Sprintf(`{"error":%q}`, execErr.Error())
+	} else {
+		draft.Status = "sent"
+	}
+	if encoded, mErr := json.Marshal(draft); mErr == nil {
+		_ = tenant.UpdateChatMessagePayload(ctx, db, draftMsg.ID, string(encoded))
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+		ID:         id.New("msg"),
+		Role:       "tool",
+		Kind:       "hidden",
+		ToolName:   toolSlug,
+		ToolCallID: id.New("call"),
+		Content:    out,
+		CreatedAt:  now,
+	})
+
+	if execErr == nil {
+		_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+			ID:        id.New("msg"),
+			Role:      "assistant",
+			Kind:      "text",
+			Content:   fmt.Sprintf("Email sent to %s.", draft.To),
+			CreatedAt: now,
+		})
+	}
+
+	return s.State(ctx, clerkUserID)
+}
+
+type SendWhatsAppDraftInput struct {
+	To       string `json:"to"`
+	Body     string `json:"body"`
+	ThreadID string `json:"thread_id"`
+}
+
+type whatsappDraftPayload struct {
+	DraftID         string `json:"draft_id"`
+	To              string `json:"to"`
+	Body            string `json:"body"`
+	ThreadID        string `json:"thread_id,omitempty"`
+	TemplateName    string `json:"template_name,omitempty"`
+	WindowExpiresAt string `json:"window_expires_at,omitempty"`
+	Status          string `json:"status"`
+	Error           string `json:"error,omitempty"`
+}
+
+func (s *Service) SendWhatsAppDraft(ctx context.Context, clerkUserID, draftID string, input SendWhatsAppDraftInput) (StateResult, error) {
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return StateResult{}, err
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return StateResult{}, err
+	}
+	defer db.Close()
+
+	messages, err := tenant.ListChatMessages(ctx, db)
+	if err != nil {
+		return StateResult{}, err
+	}
+	var draftMsg tenant.ChatMessage
+	found := false
+	for _, msg := range messages {
+		if msg.ID == draftID {
+			draftMsg = msg
+			found = true
+			break
+		}
+	}
+	if !found || draftMsg.Kind != "whatsapp_draft_card" {
+		return StateResult{}, errors.New("WhatsApp draft not found")
+	}
+
+	s.waMu.Lock()
+	if s.waSending == nil {
+		s.waSending = make(map[string]struct{})
+	}
+	if _, busy := s.waSending[draftID]; busy {
+		s.waMu.Unlock()
+		return StateResult{}, errors.New("WhatsApp draft is already sending")
+	}
+	s.waSending[draftID] = struct{}{}
+	s.waMu.Unlock()
+	defer func() {
+		s.waMu.Lock()
+		delete(s.waSending, draftID)
+		s.waMu.Unlock()
+	}()
+
+	var draft whatsappDraftPayload
+	if err := json.Unmarshal([]byte(draftMsg.Payload), &draft); err != nil {
+		return StateResult{}, errors.New("WhatsApp draft is invalid")
+	}
+	if draft.Status == "sent" {
+		return StateResult{}, errors.New("WhatsApp draft was already sent")
+	}
+	if strings.TrimSpace(input.To) != "" {
+		draft.To = strings.TrimSpace(input.To)
+	}
+	if strings.TrimSpace(input.Body) != "" {
+		draft.Body = input.Body
+	}
+	if strings.TrimSpace(input.ThreadID) != "" {
+		draft.ThreadID = strings.TrimSpace(input.ThreadID)
+	}
+	if draft.To == "" || strings.TrimSpace(draft.Body) == "" {
+		return StateResult{}, errors.New("to and body are required")
+	}
+	if draft.ThreadID != "" {
+		thread, threadErr := tenant.WhatsAppThreadByID(ctx, db, draft.ThreadID)
+		if threadErr == nil && thread.WindowExpiresAt != "" {
+			if expires, parseErr := time.Parse(time.RFC3339Nano, thread.WindowExpiresAt); parseErr == nil && time.Now().UTC().After(expires) && draft.TemplateName == "" {
+				return StateResult{}, errors.New("the 24-hour WhatsApp window has closed; use an approved template")
+			}
+		}
+	}
+
+	draft.Status = "sending"
+	draft.Error = ""
+	if encoded, mErr := json.Marshal(draft); mErr == nil {
+		_ = tenant.UpdateChatMessagePayload(ctx, db, draftMsg.ID, string(encoded))
+	}
+	var sid string
+	var sendErr error
+	if draft.TemplateName != "" {
+		sid, sendErr = s.contact.SendWhatsAppTemplate(ctx, db, draft.ThreadID, draft.To, draft.TemplateName)
+	} else {
+		sid, sendErr = s.contact.SendWhatsApp(ctx, db, draft.ThreadID, draft.To, draft.Body)
+	}
+	if sendErr != nil {
+		draft.Status = "failed"
+		draft.Error = sendErr.Error()
+	} else {
+		draft.Status = "sent"
+	}
+	if encoded, mErr := json.Marshal(draft); mErr == nil {
+		_ = tenant.UpdateChatMessagePayload(ctx, db, draftMsg.ID, string(encoded))
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+		ID:         id.New("msg"),
+		Role:       "tool",
+		Kind:       "hidden",
+		ToolName:   "send_whatsapp",
+		ToolCallID: id.New("call"),
+		Content:    fmt.Sprintf(`{"sid":%q,"status":%q}`, sid, draft.Status),
+		CreatedAt:  now,
+	})
+	if sendErr == nil {
+		_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+			ID:        id.New("msg"),
+			Role:      "assistant",
+			Kind:      "text",
+			Content:   fmt.Sprintf("WhatsApp message sent to %s.", draft.To),
+			CreatedAt: now,
+		})
+	}
+	return s.State(ctx, clerkUserID)
 }
 
 func (s *Service) UploadLogo(ctx context.Context, clerkUserID, contentType string, data []byte) (string, error) {

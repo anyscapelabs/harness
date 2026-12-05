@@ -4,6 +4,7 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import { useAuth } from "@clerk/react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter, useSearchParams } from "next/navigation";
+import { ContactStage } from "./contact-stage";
 import { ReadyStage } from "./ready-stage";
 import { useOnboardingAbout, useOnboardingBusiness } from "@/hooks/use-onboarding";
 import { useMe } from "@/hooks/use-auth";
@@ -41,7 +42,15 @@ function SetupPageInner() {
   const { isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
   const me = useMe(Boolean(isSignedIn));
   const stepParam = searchParams.get("step");
-  const [step, setStep] = useState(stepParam === "business" ? 2 : stepParam === "ready" ? 3 : 1);
+  const [step, setStep] = useState(
+    stepParam === "business"
+      ? 2
+      : stepParam === "contact"
+        ? 3
+        : stepParam === "ready"
+          ? 4
+          : 1,
+  );
   const [isChecking, setIsChecking] = useState(false);
   const [firstName, setFirstName] = useState("");
   const [surname, setSurname] = useState("");
@@ -151,8 +160,42 @@ function SetupPageInner() {
     setStep(3);
   };
 
-  if (step === 3) {
+  if (step === 4) {
     return <ReadyStage flow={flow} />;
+  }
+
+  if (step === 3) {
+    return (
+      <main className="flex min-h-screen flex-col bg-primary p-4">
+        <div className="mt-2 flex flex-1 gap-4">
+          <section className="w-full max-w-2xl rounded-2xl bg-secondary" />
+          <div className="flex flex-1 flex-col">
+            <div className="flex justify-center">
+              <div
+                role="progressbar"
+                aria-valuenow={75}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                className="h-2 w-80 overflow-hidden rounded-full bg-tertiary"
+              >
+                <div className="h-full w-3/4 rounded-full bg-accent-blue" />
+              </div>
+            </div>
+            <ContactStage
+              flow={flow}
+              onDone={() => {
+                window.history.replaceState(
+                  null,
+                  "",
+                  "/setup?step=ready&flow=" + flow,
+                );
+                setStep(4);
+              }}
+            />
+          </div>
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -163,13 +206,13 @@ function SetupPageInner() {
           <div className="flex justify-center">
             <div
               role="progressbar"
-              aria-valuenow={step === 1 ? 33 : step === 2 ? 66 : 100}
+              aria-valuenow={step === 1 ? 25 : 50}
               aria-valuemin={0}
               aria-valuemax={100}
               className="h-2 w-80 overflow-hidden rounded-full bg-tertiary"
             >
               <motion.div
-                animate={{ width: step === 1 ? "33%" : step === 2 ? "66%" : "100%" }}
+                animate={{ width: step === 1 ? "25%" : "50%" }}
                 transition={{ duration: 0.5, ease: "easeInOut" }}
                 className="h-full rounded-full bg-accent-blue"
               />

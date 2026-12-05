@@ -75,6 +75,7 @@ export function Sidebar() {
           aria-label="Routines"
           aria-current={isRoutines ? "page" : undefined}
           className={itemClass(isRoutines)}
+          onClick={() => router.push("/routines")}
         >
           <CiClock1 size={22} />
         </button>
@@ -85,7 +86,9 @@ export function Sidebar() {
       <div className="group relative mt-auto">
         <button
           type="button"
-          aria-label={profile.label}
+          aria-label={`${profile.label} profile`}
+          aria-current={pathname.startsWith("/profile") ? "page" : undefined}
+          onClick={() => router.push("/profile")}
           className="flex h-9 w-9 cursor-pointer items-center justify-center overflow-hidden rounded-full bg-secondary text-xs font-medium text-primary"
         >
           {profile.imageUrl ? (

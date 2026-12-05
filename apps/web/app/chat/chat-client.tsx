@@ -12,12 +12,17 @@ import {
   useUploadLogo,
 } from "@/hooks/use-chat";
 import { IosSpinner } from "@/components/ios-spinner";
+import { useToast } from "@/components/toast";
 import { ApprovalCard, type ApprovalData } from "./approval-card";
+import { CallCard, type CallData } from "./call-card";
 import { ChannelSourceCard } from "./channel-source-card";
 import { ChatInput } from "./chat-input";
 import { ConnectionCard, type ConnectionCardData } from "./connection-card";
 import { DocumentCard, type DocumentData } from "./document-card";
+import { DraftReplyCard, type DraftReplyData } from "./draft-reply-card";
 import { MessageBubble } from "./message-bubble";
+import { ThinkingIndicator } from "./thinking-indicator";
+import { WhatsAppDraftCard, type WhatsAppDraftData } from "./whatsapp-draft-card";
 
 function formatTime(iso: string): string {
   const date = new Date(iso);
@@ -65,6 +70,85 @@ function parseChannelSourcePayload(raw: string): {
   }
 }
 
+function parseDraftReplyPayload(raw: string): DraftReplyData {
+  try {
+    const parsed = JSON.parse(raw) as Partial<DraftReplyData>;
+    return {
+      draft_id: parsed.draft_id,
+      to: parsed.to || "",
+      subject: parsed.subject || "",
+      body: parsed.body || "",
+      cc: parsed.cc,
+      bcc: parsed.bcc,
+      status:
+        parsed.status === "sent" ||
+        parsed.status === "sending" ||
+        parsed.status === "failed" ||
+        parsed.status === "draft"
+          ? parsed.status
+          : "draft",
+      error: parsed.error,
+    };
+  } catch {
+    return { to: "", subject: "", body: "" };
+  }
+}
+
+function parseWhatsAppDraftPayload(raw: string): WhatsAppDraftData {
+  try {
+    const parsed = JSON.parse(raw) as Partial<WhatsAppDraftData>;
+    return {
+      draft_id: parsed.draft_id,
+      to: parsed.to || "",
+      body: parsed.body || "",
+      thread_id: parsed.thread_id,
+      template_name: parsed.template_name,
+      window_expires_at: parsed.window_expires_at,
+      status:
+        parsed.status === "sent" ||
+        parsed.status === "sending" ||
+        parsed.status === "failed" ||
+        parsed.status === "draft"
+          ? parsed.status
+          : "draft",
+      error: parsed.error,
+    };
+  } catch {
+    return { to: "", body: "" };
+  }
+}
+
+function parseCallPayload(raw: string): CallData {
+  try {
+    const parsed = JSON.parse(raw) as Omit<Partial<CallData>, "status"> & { status?: string };
+    const rawStatus = parsed.status || "";
+    const status: CallData["status"] =
+      rawStatus === "in-progress"
+        ? "in_progress"
+        : rawStatus === "busy" ||
+            rawStatus === "no-answer" ||
+            rawStatus === "canceled" ||
+            rawStatus === "failed"
+          ? "failed"
+          : rawStatus === "ringing" ||
+              rawStatus === "completed" ||
+              rawStatus === "queued" ||
+              rawStatus === "in_progress"
+            ? rawStatus
+            : "queued";
+    return {
+      status,
+      reason: parsed.reason,
+      urgency: parsed.urgency,
+      message: parsed.message,
+      sid: parsed.sid,
+      error: parsed.error,
+    };
+  } catch {
+    return {};
+  }
+}
+
 function parseDocumentPayload(raw: string): DocumentData {
   try {
     const parsed = JSON.parse(raw) as Omit<Partial<DocumentData>, "kind"> & {
@@ -106,7 +190,8 @@ export default function ChatClient() {
   const activateIntegration = useActivateIntegration();
   const resolveApproval = useResolveApproval();
   const uploadLogo = useUploadLogo();
-  const [connectError, setConnectError] = useState<string | null>(null);
+  const { showToast } = useToast();
+  const errorShownRef = useRef<string | null>(null);
   const confirmedRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -126,11 +211,11 @@ export default function ChatClient() {
         return activateIntegration.mutateAsync(connectedProvider);
       })
       .catch((err) => {
-        setConnectError(
+        showToast(
           err instanceof Error ? err.message : "Unable to confirm connection",
         );
       });
-  }, [connectedProvider, confirmIntegration, activateIntegration]);
+  }, [connectedProvider, confirmIntegration, activateIntegration, showToast]);
 
   const messages = chatState.data?.messages ?? [];
   const justSeeded = Boolean(chatState.data?.just_seeded);
@@ -163,7 +248,6 @@ export default function ChatClient() {
   }, [visibleMessages.length, chatState.data?.job_active]);
 
   const handleConnect = async (provider: string) => {
-    setConnectError(null);
     try {
       const url = new URL(window.location.href);
       url.searchParams.set("connected", provider);
@@ -175,14 +259,13 @@ export default function ChatClient() {
         window.location.assign(result.auth_url);
       }
     } catch (err) {
-      setConnectError(
+      showToast(
         err instanceof Error ? err.message : "Unable to start connection",
       );
     }
   };
 
   const handleSend = async (text: string, image?: File | null) => {
-    setConnectError(null);
     try {
       let content = text;
       if (image) {
@@ -195,11 +278,27 @@ export default function ChatClient() {
         await sendMessage.mutateAsync(content);
       }
     } catch (err) {
-      setConnectError(
+      showToast(
         err instanceof Error ? err.message : "Unable to send message",
       );
     }
   };
+
+  useEffect(() => {
+    if (!chatState.isError) {
+      errorShownRef.current = null;
+      return;
+    }
+    const message =
+      chatState.error instanceof Error
+        ? chatState.error.message
+        : "Unable to load chat";
+    if (errorShownRef.current === message) {
+      return;
+    }
+    errorShownRef.current = message;
+    showToast(message);
+  }, [chatState.isError, chatState.error, showToast]);
 
   const thinking =
     Boolean(chatState.data?.job_active) ||
@@ -208,6 +307,8 @@ export default function ChatClient() {
     activateIntegration.isPending ||
     resolveApproval.isPending ||
     uploadLogo.isPending;
+
+  const thinkingActivity = chatState.data?.activity;
 
   if (!chatState.data && !chatState.isError) {
     return (
@@ -240,7 +341,7 @@ export default function ChatClient() {
               </div>
             </div>
           </div>
-          <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3 px-4 pt-2">
+          <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3 px-4 pt-2 pb-8">
             {visibleMessages.map((message) => {
               const shouldAnimate =
                 initialLoadedIds === null || !initialLoadedIds.has(message.id);
@@ -289,6 +390,18 @@ export default function ChatClient() {
                 const source = parseChannelSourcePayload(message.payload);
                 return <ChannelSourceCard key={message.id} source={source} />;
               }
+              if (message.kind === "draft_reply_card") {
+                const draft = parseDraftReplyPayload(message.payload);
+                return <DraftReplyCard key={message.id} data={draft} />;
+              }
+              if (message.kind === "whatsapp_draft_card") {
+                const draft = parseWhatsAppDraftPayload(message.payload);
+                return <WhatsAppDraftCard key={message.id} data={draft} />;
+              }
+              if (message.kind === "call_card") {
+                const call = parseCallPayload(message.payload);
+                return <CallCard key={message.id} data={call} />;
+              }
               if (message.kind === "document_card") {
                 const doc = parseDocumentPayload(message.payload);
                 return <DocumentCard key={message.id} data={doc} />;
@@ -305,38 +418,7 @@ export default function ChatClient() {
               );
             })}
             {thinking && !chatState.isError && (
-              <MessageBubble role="agent" animate>
-                <span
-                  role="status"
-                  aria-label="Argus is thinking"
-                  className="flex items-center gap-1 py-0.5"
-                >
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-current" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-current [animation-delay:150ms]" />
-                  <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-current [animation-delay:300ms]" />
-                </span>
-              </MessageBubble>
-            )}
-            {chatState.isError && (
-              <div className="flex items-center gap-3 text-xs text-red-500">
-                <span>
-                  {chatState.error instanceof Error
-                    ? chatState.error.message
-                    : "Unable to load chat"}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => chatState.refetch()}
-                  className="cursor-pointer underline underline-offset-2"
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            {connectError && (
-              <p role="alert" className="text-xs text-red-500">
-                {connectError}
-              </p>
+              <ThinkingIndicator activity={thinkingActivity} />
             )}
             <div ref={bottomRef} />
           </div>

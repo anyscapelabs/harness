@@ -9,7 +9,10 @@ export function ThemeTracker() {
     const media = window.matchMedia(QUERY);
 
     const apply = (matches: boolean) => {
-      document.documentElement.classList.toggle("dark", matches);
+      const stored = window.localStorage.getItem("appearance-theme");
+      const dark =
+        stored === "dark" ? true : stored === "light" ? false : matches;
+      document.documentElement.classList.toggle("dark", dark);
     };
 
     const onChange = (event: MediaQueryListEvent) => apply(event.matches);

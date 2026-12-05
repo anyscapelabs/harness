@@ -140,6 +140,22 @@ func (s *Store) migrate() error {
 			source TEXT NOT NULL,
 			created_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS twilio_senders (
+			phone_e164 TEXT PRIMARY KEY,
+			tenant_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			provider_sid TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'active',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_twilio_senders_tenant ON twilio_senders(tenant_id)`,
+		`CREATE TABLE IF NOT EXISTS twilio_calls (
+			call_sid TEXT PRIMARY KEY,
+			tenant_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		)`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -389,4 +405,85 @@ func (s *Store) RecordWebhookEvent(ctx context.Context, id, source string) (bool
 	}
 	affected, _ := res.RowsAffected()
 	return affected > 0, nil
+}
+
+type TwilioSender struct {
+	Phone       string
+	TenantID    string
+	UserID      string
+	Kind        string
+	ProviderSID string
+	Status      string
+	CreatedAt   string
+}
+
+func (s *Store) UpsertTwilioSender(ctx context.Context, sender TwilioSender) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO twilio_senders (phone_e164, tenant_id, user_id, kind, provider_sid, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(phone_e164) DO UPDATE SET
+			tenant_id = excluded.tenant_id,
+			user_id = excluded.user_id,
+			kind = excluded.kind,
+			provider_sid = excluded.provider_sid,
+			status = excluded.status`,
+		sender.Phone, sender.TenantID, sender.UserID, sender.Kind, sender.ProviderSID, sender.Status, sender.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) TwilioSenderByPhone(ctx context.Context, phone string) (TwilioSender, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT phone_e164, tenant_id, user_id, kind, provider_sid, status, created_at FROM twilio_senders WHERE phone_e164 = ?`,
+		phone,
+	)
+	var sender TwilioSender
+	err := row.Scan(&sender.Phone, &sender.TenantID, &sender.UserID, &sender.Kind, &sender.ProviderSID, &sender.Status, &sender.CreatedAt)
+	return sender, err
+}
+
+func (s *Store) UserByTenantID(ctx context.Context, tenantID string) (User, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, clerk_user_id, email, tenant_id, onboarding_state, created_at, updated_at FROM users WHERE tenant_id = ?`,
+		tenantID,
+	)
+	var user User
+	err := row.Scan(&user.ID, &user.ClerkUserID, &user.Email, &user.TenantID, &user.OnboardingState, &user.CreatedAt, &user.UpdatedAt)
+	return user, err
+}
+
+func (s *Store) RecordCallRoute(ctx context.Context, callSID, tenantID, userID, createdAt string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO twilio_calls (call_sid, tenant_id, user_id, created_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(call_sid) DO UPDATE SET tenant_id = excluded.tenant_id, user_id = excluded.user_id`,
+		callSID, tenantID, userID, createdAt,
+	)
+	return err
+}
+
+func (s *Store) CallRoute(ctx context.Context, callSID string) (string, string, error) {
+	var tenantID, userID string
+	err := s.db.QueryRowContext(ctx, `SELECT tenant_id, user_id FROM twilio_calls WHERE call_sid = ?`, callSID).Scan(&tenantID, &userID)
+	return tenantID, userID, err
+}
+
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, clerk_user_id, email, tenant_id, onboarding_state, created_at, updated_at FROM users ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]User, 0)
+	for rows.Next() {
+		var user User
+		if err := rows.Scan(&user.ID, &user.ClerkUserID, &user.Email, &user.TenantID, &user.OnboardingState, &user.CreatedAt, &user.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, user)
+	}
+	return out, rows.Err()
 }

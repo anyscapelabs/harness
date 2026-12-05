@@ -3,6 +3,7 @@ package computer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"argus-harness/apps/api/internal/composio"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/memory"
+	"argus-harness/apps/api/internal/schedule"
 	"argus-harness/apps/api/internal/store"
 	"argus-harness/apps/api/internal/tenant"
 )
@@ -122,6 +124,8 @@ func (c *Computer) runJob(rootCtx context.Context, job store.AgentJob) {
 		runErr = c.handleWebhookJob(ctx, db, user, profile, job.Payload)
 	case "approval":
 		runErr = c.handleApprovalJob(ctx, db, user, profile, job.Payload)
+	case "routine":
+		runErr = c.handleRoutineJob(ctx, db, user, profile, job.Payload)
 	default:
 		runErr = fmt.Errorf("unknown job source: %s", job.Source)
 	}
@@ -152,6 +156,7 @@ func (c *Computer) handleChatJob(ctx context.Context, db tenant.SQLDB, user stor
 			Memories:      memories,
 			History:       history,
 			Integrations:  integrations,
+			Acknowledge:   true,
 		})
 		if err != nil {
 			return err
@@ -174,6 +179,73 @@ func (c *Computer) handleChatJob(ctx context.Context, db tenant.SQLDB, user stor
 	if !profile.AgentOnboarding {
 		_ = tenant.SetAgentOnboarding(ctx, db, user.ID, true)
 	}
+	return nil
+}
+
+func (c *Computer) handleRoutineJob(ctx context.Context, db tenant.SQLDB, user store.User, profile tenant.Onboarding, rawPayload string) error {
+	var payload struct {
+		RoutineID string `json:"routine_id"`
+	}
+	if err := json.Unmarshal([]byte(rawPayload), &payload); err != nil {
+		return err
+	}
+	routine, err := tenant.ReadRoutine(ctx, db, payload.RoutineID)
+	if err != nil {
+		return err
+	}
+	if routine.Status != "active" {
+		return nil
+	}
+
+	reply := "Set LLM_API_KEY on the API server to enable scheduled routines."
+	status := "ok"
+	if c.agent.Configured() {
+		summary, history, memories := c.prepareContext(ctx, db, user.TenantID, routine.Title)
+		integrations, _ := tenant.ListIntegrations(ctx, db)
+		directive := fmt.Sprintf(
+			"This is the scheduled routine %q. Instructions: %s. Execute it now using tools where needed. "+
+				"If the result needs the owner's attention or someone must handle something, call create_inbox_item. "+
+				"Then finish with a short plain-text report of what you did.",
+			routine.Title, routine.Instructions,
+		)
+		generated, runErr := c.agent.Run(ctx, db, agent.RunInput{
+			UserID:        user.ID,
+			TenantID:      user.TenantID,
+			Profile:       profile,
+			ThreadSummary: summary,
+			Memories:      memories,
+			History:       history,
+			Integrations:  integrations,
+			Directive:     directive,
+		})
+		if runErr != nil {
+			status = "failed"
+			reply = fmt.Sprintf("Routine %s failed: %s", routine.Title, runErr.Error())
+		} else if generated != "" {
+			reply = generated
+		}
+	}
+
+	now := time.Now().UTC()
+	if err := tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+		ID:        id.New("msg"),
+		Role:      "assistant",
+		Kind:      "text",
+		Content:   reply,
+		CreatedAt: now.Format(time.RFC3339Nano),
+	}); err != nil {
+		return err
+	}
+
+	nextRun := ""
+	if loc, locErr := time.LoadLocation(routine.Timezone); locErr == nil {
+		if next, nextErr := schedule.Next(routine.Cron, now, loc); nextErr == nil {
+			nextRun = next.Format(time.RFC3339Nano)
+		} else {
+			status = "invalid schedule"
+		}
+	}
+	_ = tenant.UpdateRoutineRun(ctx, db, routine.ID, now.Format(time.RFC3339Nano), nextRun, status)
 	return nil
 }
 
@@ -267,6 +339,12 @@ func (c *Computer) handleApprovalJob(ctx context.Context, db tenant.SQLDB, user 
 	}
 	if approval.Status != "approved" {
 		return nil
+	}
+	if composio.IsEmailSendTool(approval.ToolSlug) {
+		return errors.New("email sends must go through draft cards")
+	}
+	if composio.IsWhatsAppTool(approval.ToolSlug) {
+		return errors.New("WhatsApp sends must go through draft cards")
 	}
 
 	var args map[string]any

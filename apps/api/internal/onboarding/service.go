@@ -57,6 +57,17 @@ type BusinessRequest struct {
 	Flow           string
 }
 
+type ContactRequest struct {
+	Phone           string
+	WhatsApp        string
+	CallConsent     bool
+	WhatsAppConsent bool
+	Timezone        string
+	QuietHoursStart string
+	QuietHoursEnd   string
+	Flow            string
+}
+
 type Result struct {
 	NextPath string
 	State    string
@@ -163,7 +174,91 @@ func (s *Service) Business(ctx context.Context, clerkUserID string, request Busi
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{NextPath: "/setup?step=ready&flow=" + flowToken, State: "business_done"}, nil
+	return Result{NextPath: "/setup?step=contact&flow=" + flowToken, State: "business_done"}, nil
+}
+
+func (s *Service) Contact(ctx context.Context, clerkUserID string, request ContactRequest) (Result, error) {
+	user, err := s.authorizedUser(ctx, clerkUserID, request.Flow)
+	if err != nil {
+		return Result{}, err
+	}
+	phone, ok := validate.Phone(request.Phone)
+	if !ok {
+		return Result{}, errors.New("invalid phone number")
+	}
+	whatsapp := phone
+	if strings.TrimSpace(request.WhatsApp) != "" {
+		whatsapp, ok = validate.Phone(request.WhatsApp)
+		if !ok {
+			return Result{}, errors.New("invalid WhatsApp number")
+		}
+	}
+	timezone := strings.TrimSpace(request.Timezone)
+	if timezone == "" {
+		timezone = "Africa/Johannesburg"
+	}
+	if _, err := time.LoadLocation(timezone); err != nil {
+		return Result{}, errors.New("invalid timezone")
+	}
+	quietStart := strings.TrimSpace(request.QuietHoursStart)
+	if quietStart == "" {
+		quietStart = "21:00"
+	}
+	quietEnd := strings.TrimSpace(request.QuietHoursEnd)
+	if quietEnd == "" {
+		quietEnd = "08:00"
+	}
+	if _, err := time.Parse("15:04", quietStart); err != nil {
+		return Result{}, errors.New("invalid quiet hours start")
+	}
+	if _, err := time.Parse("15:04", quietEnd); err != nil {
+		return Result{}, errors.New("invalid quiet hours end")
+	}
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return Result{}, err
+	}
+	defer db.Close()
+	profile, _ := tenant.ReadOnboarding(ctx, db, user.ID)
+	profile.UserID = user.ID
+	if profile.Timezone == "" {
+		profile.Timezone = "Africa/Johannesburg"
+	}
+	if profile.QuietHoursStart == "" {
+		profile.QuietHoursStart = "21:00"
+	}
+	if profile.QuietHoursEnd == "" {
+		profile.QuietHoursEnd = "08:00"
+	}
+	profile.Phone = phone
+	profile.WhatsApp = whatsapp
+	profile.Timezone = timezone
+	profile.QuietHoursStart = quietStart
+	profile.QuietHoursEnd = quietEnd
+	profile.State = "contact_done"
+	profile.CallEnabled = request.CallConsent
+	profile.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	now := profile.UpdatedAt
+	if request.CallConsent {
+		profile.CallConsentAt = now
+	}
+	if request.WhatsAppConsent {
+		profile.WhatsAppConsentAt = now
+	}
+	if err := tenant.WriteOnboarding(ctx, db, profile); err != nil {
+		return Result{}, err
+	}
+	if err := tenant.SetContact(ctx, db, user.ID, phone, whatsapp, timezone, quietStart, quietEnd, request.CallConsent, request.WhatsAppConsent); err != nil {
+		return Result{}, err
+	}
+	if err := s.store.UpdateOnboardingState(ctx, user.ID, "contact_done"); err != nil {
+		return Result{}, err
+	}
+	flowToken, err := s.signer.Sign(user.ClerkUserID, 24*time.Hour)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{NextPath: "/setup?step=ready&flow=" + flowToken, State: "contact_done"}, nil
 }
 
 func (s *Service) Complete(ctx context.Context, clerkUserID, flow string) (Result, error) {
@@ -180,7 +275,7 @@ func (s *Service) Complete(ctx context.Context, clerkUserID, flow string) (Resul
 	if err != nil {
 		return Result{}, err
 	}
-	if profile.State != "business_done" && profile.State != "provisioned" {
+	if profile.State != "business_done" && profile.State != "contact_done" && profile.State != "provisioned" {
 		return Result{}, errors.New("onboarding is not ready")
 	}
 	profile.State = "provisioned"

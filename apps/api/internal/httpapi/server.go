@@ -11,12 +11,14 @@ import (
 	"argus-harness/apps/api/internal/auth"
 	"argus-harness/apps/api/internal/chat"
 	"argus-harness/apps/api/internal/config"
+	"argus-harness/apps/api/internal/contact"
 	"argus-harness/apps/api/internal/geo"
 	"argus-harness/apps/api/internal/onboarding"
 	"argus-harness/apps/api/internal/ratelimit"
 	"argus-harness/apps/api/internal/store"
 	"argus-harness/apps/api/internal/tenant"
 	"argus-harness/apps/api/internal/triggers"
+	"argus-harness/apps/api/internal/twiliohook"
 
 	"github.com/clerk/clerk-sdk-go/v2"
 	"github.com/go-chi/chi/v5"
@@ -29,13 +31,15 @@ type Server struct {
 	auth          *auth.Service
 	onboarding    *onboarding.Service
 	chat          *chat.Service
+	contact       *contact.Service
 	triggers      *triggers.Service
+	twilioHook    *twiliohook.Service
 	geo           *geo.Resolver
 	startLimiter  *ratelimit.Limiter
 	verifyLimiter *ratelimit.Limiter
 }
 
-func New(cfg config.Config, control *store.Store, tenants *tenant.Provisioner, authService *auth.Service, onboardingService *onboarding.Service, chatService *chat.Service, triggersService *triggers.Service, geoResolver *geo.Resolver) *Server {
+func New(cfg config.Config, control *store.Store, tenants *tenant.Provisioner, authService *auth.Service, onboardingService *onboarding.Service, chatService *chat.Service, contactService *contact.Service, triggersService *triggers.Service, twilioHookService *twiliohook.Service, geoResolver *geo.Resolver) *Server {
 	return &Server{
 		cfg:           cfg,
 		store:         control,
@@ -43,7 +47,9 @@ func New(cfg config.Config, control *store.Store, tenants *tenant.Provisioner, a
 		auth:          authService,
 		onboarding:    onboardingService,
 		chat:          chatService,
+		contact:       contactService,
 		triggers:      triggersService,
+		twilioHook:    twilioHookService,
 		geo:           geoResolver,
 		startLimiter:  ratelimit.New(cfg.AuthRequestLimit, cfg.AuthRequestWindow),
 		verifyLimiter: ratelimit.New(cfg.AuthVerifyLimit, cfg.AuthVerifyWindow),
@@ -59,15 +65,38 @@ func (s *Server) Router() http.Handler {
 	r.Post("/v1/auth/email/start", s.startEmail)
 	r.Post("/v1/auth/email/verify", s.verifyEmail)
 	r.Post("/v1/webhooks/composio", s.composioWebhook)
+	r.Post("/v1/webhooks/twilio/whatsapp", s.twilioWhatsAppWebhook)
+	r.Post("/v1/webhooks/twilio/voice", s.twilioVoiceWebhook)
+	r.Post("/v1/webhooks/twilio/voice/status", s.twilioVoiceStatusWebhook)
 	r.Group(func(r chi.Router) {
 		r.Use(auth.RequireAuth())
 		r.Get("/v1/auth/me", s.me)
 		r.Post("/v1/onboarding/about", s.onboardingAbout)
 		r.Post("/v1/onboarding/business", s.onboardingBusiness)
+		r.Post("/v1/onboarding/contact", s.onboardingContact)
 		r.Post("/v1/onboarding/complete", s.onboardingComplete)
+		r.Get("/v1/inbox", s.inboxList)
+		r.Post("/v1/inbox/{id}/action", s.inboxAction)
+		r.Get("/v1/routines", s.routinesList)
+		r.Post("/v1/routines", s.routinesCreate)
+		r.Post("/v1/routines/{id}/status", s.routinesStatus)
+		r.Post("/v1/routines/{id}/run", s.routinesRun)
+		r.Delete("/v1/routines/{id}", s.routinesDelete)
+		r.Get("/v1/contact", s.contactGet)
+		r.Put("/v1/contact", s.contactSave)
+		r.Post("/v1/contact/verify/start", s.contactVerifyStart)
+		r.Post("/v1/contact/verify/check", s.contactVerifyCheck)
+		r.Post("/v1/contact/whatsapp/opt-in", s.contactWhatsAppOptIn)
+		r.Post("/v1/contact/whatsapp/disconnect", s.contactWhatsAppDisconnect)
+		r.Post("/v1/contact/test-call", s.contactTestCall)
+		r.Post("/v1/contact/test-whatsapp", s.contactTestWhatsApp)
+		r.Post("/v1/contact/call-enabled", s.contactCallEnabled)
+		r.Get("/v1/usage", s.tokenUsage)
 		r.Get("/v1/chat/state", s.chatState)
 		r.Post("/v1/chat/messages", s.chatSend)
 		r.Post("/v1/chat/approvals/{id}/resolve", s.chatResolveApproval)
+		r.Post("/v1/chat/drafts/{id}/send", s.chatSendDraft)
+		r.Post("/v1/chat/whatsapp-drafts/{id}/send", s.chatSendWhatsAppDraft)
 		r.Post("/v1/integrations/connect", s.integrationConnect)
 		r.Post("/v1/integrations/confirm", s.integrationConfirm)
 		r.Post("/v1/integrations/activate", s.integrationActivate)
@@ -86,7 +115,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -266,6 +295,331 @@ func (s *Server) onboardingBusiness(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"next_path": result.NextPath, "state": result.State})
 }
 
+func (s *Server) onboardingContact(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body struct {
+		Phone           string `json:"phone"`
+		WhatsApp        string `json:"whatsapp"`
+		CallConsent     bool   `json:"call_consent"`
+		WhatsAppConsent bool   `json:"whatsapp_consent"`
+		Timezone        string `json:"timezone"`
+		QuietHoursStart string `json:"quiet_hours_start"`
+		QuietHoursEnd   string `json:"quiet_hours_end"`
+		Flow            string `json:"flow"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	result, err := s.onboarding.Contact(r.Context(), claims.Subject, onboarding.ContactRequest{
+		Phone: body.Phone, WhatsApp: body.WhatsApp, CallConsent: body.CallConsent,
+		WhatsAppConsent: body.WhatsAppConsent, Timezone: body.Timezone,
+		QuietHoursStart: body.QuietHoursStart, QuietHoursEnd: body.QuietHoursEnd, Flow: body.Flow,
+	})
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"next_path": result.NextPath, "state": result.State})
+}
+
+func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	filter := r.URL.Query().Get("filter")
+	if filter == "" {
+		filter = "open"
+	}
+	items, err := s.chat.ListInbox(r.Context(), claims.Subject, filter)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) inboxAction(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body struct {
+		Action string `json:"action"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	items, err := s.chat.InboxAction(r.Context(), claims.Subject, chi.URLParam(r, "id"), body.Action)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) routinesList(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	items, err := s.chat.ListRoutines(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routines": items})
+}
+
+func (s *Server) routinesCreate(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body chat.RoutineInput
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	items, err := s.chat.CreateRoutine(r.Context(), claims.Subject, body)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routines": items})
+}
+
+func (s *Server) routinesStatus(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	items, err := s.chat.SetRoutineStatus(r.Context(), claims.Subject, chi.URLParam(r, "id"), body.Status)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routines": items})
+}
+
+func (s *Server) routinesRun(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	items, err := s.chat.RunRoutine(r.Context(), claims.Subject, chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routines": items})
+}
+
+func (s *Server) routinesDelete(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	items, err := s.chat.DeleteRoutine(r.Context(), claims.Subject, chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routines": items})
+}
+
+func (s *Server) contactGet(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	status, err := s.contact.Get(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactSave(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body contact.SaveInput
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	status, err := s.contact.Save(r.Context(), claims.Subject, body)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactVerifyStart(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	status, err := s.contact.StartVerification(r.Context(), claims.Subject)
+	if err != nil {
+		log.Printf("contact verify start: %v", err)
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactVerifyCheck(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	status, err := s.contact.CheckVerification(r.Context(), claims.Subject, body.Code)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactWhatsAppOptIn(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	status, err := s.contact.StartWhatsAppOptIn(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactWhatsAppDisconnect(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	status, err := s.contact.SetWhatsAppOptIn(r.Context(), claims.Subject, false)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactTestCall(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	outcome, err := s.contact.TestCall(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, outcome)
+}
+
+func (s *Server) contactTestWhatsApp(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	status, err := s.contact.TestWhatsApp(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) contactCallEnabled(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	status, err := s.contact.SetCallEnabled(r.Context(), claims.Subject, body.Enabled)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) twilioWhatsAppWebhook(w http.ResponseWriter, r *http.Request) {
+	if err := s.twilioHook.HandleWhatsApp(w, r); err != nil {
+		log.Printf("twilio whatsapp webhook: %v", err)
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "accepted"})
+}
+
+func (s *Server) twilioVoiceWebhook(w http.ResponseWriter, r *http.Request) {
+	if err := s.twilioHook.HandleVoice(w, r); err != nil {
+		log.Printf("twilio voice webhook: %v", err)
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+}
+
+func (s *Server) twilioVoiceStatusWebhook(w http.ResponseWriter, r *http.Request) {
+	if err := s.twilioHook.HandleVoiceStatus(w, r); err != nil {
+		log.Printf("twilio voice status webhook: %v", err)
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) onboardingComplete(w http.ResponseWriter, r *http.Request) {
 	claims, ok := clerk.SessionClaimsFromContext(r.Context())
 	if !ok || claims == nil {
@@ -285,6 +639,31 @@ func (s *Server) onboardingComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"next_path": result.NextPath, "state": result.State})
+}
+
+func (s *Server) tokenUsage(w http.ResponseWriter, r *http.Request) {
+	claims, err := s.auth.SessionClaims(r.Context())
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	user, err := s.store.UserByClerkID(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	db, _, err := s.tenants.DB(r.Context(), user)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to open tenant")
+		return
+	}
+	defer db.Close()
+	usage, err := tenant.ReadTokenUsage(r.Context(), db, user.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load usage")
+		return
+	}
+	writeJSON(w, http.StatusOK, usage)
 }
 
 func (s *Server) chatState(w http.ResponseWriter, r *http.Request) {
@@ -408,6 +787,48 @@ func (s *Server) chatResolveApproval(w http.ResponseWriter, r *http.Request) {
 	result, err := s.chat.ResolveApproval(r.Context(), claims.Subject, approvalID, body.Decision)
 	if err != nil {
 		log.Printf("chat resolve approval: %v", err)
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) chatSendDraft(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body chat.SendDraftInput
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	draftID := chi.URLParam(r, "id")
+	result, err := s.chat.SendDraft(r.Context(), claims.Subject, draftID, body)
+	if err != nil {
+		log.Printf("chat send draft: %v", err)
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) chatSendWhatsAppDraft(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var body chat.SendWhatsAppDraftInput
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid request")
+		return
+	}
+	draftID := chi.URLParam(r, "id")
+	result, err := s.chat.SendWhatsAppDraft(r.Context(), claims.Subject, draftID, body)
+	if err != nil {
+		log.Printf("chat send whatsapp draft: %v", err)
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}

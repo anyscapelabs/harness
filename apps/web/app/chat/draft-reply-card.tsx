@@ -4,10 +4,18 @@ import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { IoCheckmark } from "react-icons/io5";
 
+import { useToast } from "@/components/toast";
+import { useSendDraft } from "@/hooks/use-chat";
+
 export type DraftReplyData = {
+  draft_id?: string;
   to: string;
   subject: string;
   body: string;
+  cc?: string;
+  bcc?: string;
+  status?: "draft" | "sending" | "sent" | "failed";
+  error?: string;
 };
 
 function Spinner() {
@@ -30,14 +38,33 @@ function Tick() {
 }
 
 export function DraftReplyCard({ data }: { data: DraftReplyData }) {
+  const sendDraft = useSendDraft();
   const [open, setOpen] = useState(false);
   const [to, setTo] = useState(data.to);
   const [subject, setSubject] = useState(data.subject);
   const [body, setBody] = useState(data.body);
-  const [sending, setSending] = useState(false);
-  const [sent, setSent] = useState(false);
+  const [cc, setCc] = useState(data.cc ?? "");
+  const [bcc, setBcc] = useState(data.bcc ?? "");
+  const { showToast } = useToast();
   const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const sendingRef = useRef(false);
 
+  const errorRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!data.error) {
+      errorRef.current = null;
+      return;
+    }
+    if (errorRef.current === data.error) {
+      return;
+    }
+    errorRef.current = data.error;
+    showToast(data.error);
+  }, [data.error, showToast]);
+
+  const sending = sendDraft.isPending || data.status === "sending";
+  const sent = data.status === "sent";
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
@@ -45,22 +72,39 @@ export function DraftReplyCard({ data }: { data: DraftReplyData }) {
     el.style.height = `${el.scrollHeight}px`;
   }, [body, open]);
 
-  const handleSend = () => {
-    if (sending || sent) return;
-    setSending(true);
-    setTimeout(() => {
-      setSending(false);
-      setSent(true);
-      setTimeout(() => {
-        setOpen(false);
-        setSent(false);
-      }, 1400);
-    }, 1000);
+  useEffect(() => {
+    if (!sent) return;
+    const timer = window.setTimeout(() => setOpen(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [sent]);
+
+  const handleSend = async () => {
+    if (sendingRef.current || sending || sent) return;
+    if (!data.draft_id) {
+      showToast("This draft cannot be sent.");
+      return;
+    }
+    sendingRef.current = true;
+    try {
+      await sendDraft.mutateAsync({
+        draftId: data.draft_id,
+        to,
+        subject,
+        body,
+        cc,
+        bcc,
+      });
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Unable to send this email.",
+      );
+    } finally {
+      sendingRef.current = false;
+    }
   };
 
   const closeModal = () => {
     setOpen(false);
-    setSent(false);
   };
 
   return (
@@ -69,18 +113,28 @@ export function DraftReplyCard({ data }: { data: DraftReplyData }) {
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="truncate text-sm font-medium text-primary">
-              Email to {to}
+              Email to {data.to}
             </p>
-            <span className="text-xs text-secondary">Draft</span>
+            <span
+              className={`text-xs ${
+                data.status === "failed" ? "text-accent-danger" : "text-secondary"
+              }`}
+            >
+              {sent
+                ? "Sent"
+                : sending
+                  ? "Sending"
+                  : data.status === "failed"
+                    ? "Failed — try again"
+                    : "Draft"}
+            </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                setSent(false);
-                setOpen(true);
-              }}
-              className="cursor-pointer rounded-full bg-tertiary px-3 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-quaternary"
+              onClick={() => setOpen(true)}
+              disabled={sending || sent}
+              className="cursor-pointer rounded-full bg-tertiary px-3 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-quaternary disabled:cursor-default disabled:opacity-60"
             >
               Edit
             </button>
@@ -170,17 +224,34 @@ export function DraftReplyCard({ data }: { data: DraftReplyData }) {
                 <input
                   value={to}
                   onChange={(event) => setTo(event.target.value)}
+                  aria-label="To"
                   className="w-full bg-transparent py-3 text-sm text-primary outline-none"
                 />
                 <input
                   value={subject}
                   onChange={(event) => setSubject(event.target.value)}
+                  aria-label="Subject"
                   className="w-full bg-transparent py-3 text-sm text-primary outline-none"
+                />
+                <input
+                  value={cc}
+                  onChange={(event) => setCc(event.target.value)}
+                  aria-label="CC"
+                  placeholder="CC (optional)"
+                  className="w-full bg-transparent py-3 text-sm text-primary outline-none placeholder:text-subtle"
+                />
+                <input
+                  value={bcc}
+                  onChange={(event) => setBcc(event.target.value)}
+                  aria-label="BCC"
+                  placeholder="BCC (optional)"
+                  className="w-full bg-transparent py-3 text-sm text-primary outline-none placeholder:text-subtle"
                 />
                 <textarea
                   ref={bodyRef}
                   value={body}
                   onChange={(event) => setBody(event.target.value)}
+                  aria-label="Body"
                   rows={1}
                   className="block w-full resize-none overflow-hidden bg-transparent py-3 text-sm leading-6 text-primary outline-none"
                 />

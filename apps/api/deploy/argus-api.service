@@ -1,0 +1,15 @@
+[Unit]
+Description=Argus API
+After=network.target
+
+[Service]
+Type=simple
+User=argus
+WorkingDirectory=/opt/argus
+ExecStart=/opt/argus/api
+EnvironmentFile=/opt/argus/api.env
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

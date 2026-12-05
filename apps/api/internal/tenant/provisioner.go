@@ -224,6 +224,17 @@ func migrate(db *sql.DB) error {
 			onboarding_state TEXT NOT NULL DEFAULT 'signed_up',
 			agent_onboarding INTEGER NOT NULL DEFAULT 0,
 			business_logo_url TEXT NOT NULL DEFAULT '',
+			phone_e164 TEXT NOT NULL DEFAULT '',
+			phone_verified_at TEXT NOT NULL DEFAULT '',
+			call_consent_at TEXT NOT NULL DEFAULT '',
+			call_enabled INTEGER NOT NULL DEFAULT 1,
+			whatsapp_e164 TEXT NOT NULL DEFAULT '',
+			whatsapp_opted_in_at TEXT NOT NULL DEFAULT '',
+			whatsapp_consent_at TEXT NOT NULL DEFAULT '',
+			whatsapp_opted_out_at TEXT NOT NULL DEFAULT '',
+			timezone TEXT NOT NULL DEFAULT 'Africa/Johannesburg',
+			quiet_hours_start TEXT NOT NULL DEFAULT '21:00',
+			quiet_hours_end TEXT NOT NULL DEFAULT '08:00',
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS chat_messages (
@@ -247,6 +258,7 @@ func migrate(db *sql.DB) error {
 			id TEXT PRIMARY KEY,
 			summary TEXT NOT NULL DEFAULT '',
 			summarized_until TEXT NOT NULL DEFAULT '',
+			activity TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS memory_items (
@@ -276,6 +288,91 @@ func migrate(db *sql.DB) error {
 			payload TEXT NOT NULL DEFAULT '{}',
 			created_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS call_logs (
+			id TEXT PRIMARY KEY,
+			provider_sid TEXT NOT NULL DEFAULT '',
+			to_e164 TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			urgency TEXT NOT NULL DEFAULT 'normal',
+			status TEXT NOT NULL DEFAULT 'queued',
+			duration_seconds INTEGER NOT NULL DEFAULT 0,
+			error TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS whatsapp_threads (
+			id TEXT PRIMARY KEY,
+			wa_id TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL DEFAULT '',
+			last_inbound_at TEXT NOT NULL DEFAULT '',
+			window_expires_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS whatsapp_messages (
+			id TEXT PRIMARY KEY,
+			thread_id TEXT NOT NULL DEFAULT '',
+			direction TEXT NOT NULL DEFAULT 'inbound',
+			provider_sid TEXT NOT NULL DEFAULT '',
+			from_e164 TEXT NOT NULL DEFAULT '',
+			to_e164 TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			template_name TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_thread ON whatsapp_messages(thread_id, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_call_logs_sid ON call_logs(provider_sid)`,
+		`CREATE TABLE IF NOT EXISTS inbox_items (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			body TEXT NOT NULL DEFAULT '',
+			action TEXT NOT NULL DEFAULT 'Check',
+			urgency TEXT NOT NULL DEFAULT 'normal',
+			status TEXT NOT NULL DEFAULT 'open',
+			source TEXT NOT NULL DEFAULT '',
+			due_at TEXT NOT NULL DEFAULT '',
+			routine_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			completed_at TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_items(status, created_at)`,
+		`CREATE TABLE IF NOT EXISTS routines (
+			id TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			instructions TEXT NOT NULL DEFAULT '',
+			schedule TEXT NOT NULL DEFAULT '',
+			cron TEXT NOT NULL,
+			timezone TEXT NOT NULL DEFAULT 'Africa/Johannesburg',
+			status TEXT NOT NULL DEFAULT 'active',
+			next_run_at TEXT NOT NULL DEFAULT '',
+			last_run_at TEXT NOT NULL DEFAULT '',
+			last_status TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS token_usage_state (
+			id TEXT PRIMARY KEY,
+			daily_anchor_at TEXT NOT NULL DEFAULT '',
+			monthly_anchor_at TEXT NOT NULL DEFAULT '',
+			daily_tokens INTEGER NOT NULL DEFAULT 0,
+			monthly_tokens INTEGER NOT NULL DEFAULT 0,
+			first_usage_at TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE TABLE IF NOT EXISTS token_usage_events (
+			id TEXT PRIMARY KEY,
+			prompt_tokens INTEGER NOT NULL DEFAULT 0,
+			completion_tokens INTEGER NOT NULL DEFAULT 0,
+			total_tokens INTEGER NOT NULL DEFAULT 0,
+			cached_tokens INTEGER NOT NULL DEFAULT 0,
+			estimated INTEGER NOT NULL DEFAULT 0,
+			request_id TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_routines_due ON routines(status, next_run_at)`,
 	}
 	for _, statement := range statements {
 		if _, err := db.Exec(statement); err != nil {
@@ -291,6 +388,15 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	hasActivity, err := hasColumn(db, "thread_state", "activity")
+	if err != nil {
+		return err
+	}
+	if !hasActivity {
+		if _, err := db.Exec(`ALTER TABLE thread_state ADD COLUMN activity TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	hasLogo, err := hasColumn(db, "onboarding", "business_logo_url")
 	if err != nil {
 		return err
@@ -298,6 +404,33 @@ func migrate(db *sql.DB) error {
 	if !hasLogo {
 		if _, err := db.Exec(`ALTER TABLE onboarding ADD COLUMN business_logo_url TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
+		}
+	}
+	contactColumns := []struct {
+		name string
+		def  string
+	}{
+		{"phone_e164", "TEXT NOT NULL DEFAULT ''"},
+		{"phone_verified_at", "TEXT NOT NULL DEFAULT ''"},
+		{"call_consent_at", "TEXT NOT NULL DEFAULT ''"},
+		{"call_enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"whatsapp_e164", "TEXT NOT NULL DEFAULT ''"},
+		{"whatsapp_opted_in_at", "TEXT NOT NULL DEFAULT ''"},
+		{"whatsapp_consent_at", "TEXT NOT NULL DEFAULT ''"},
+		{"whatsapp_opted_out_at", "TEXT NOT NULL DEFAULT ''"},
+		{"timezone", "TEXT NOT NULL DEFAULT 'Africa/Johannesburg'"},
+		{"quiet_hours_start", "TEXT NOT NULL DEFAULT '21:00'"},
+		{"quiet_hours_end", "TEXT NOT NULL DEFAULT '08:00'"},
+	}
+	for _, column := range contactColumns {
+		has, err := hasColumn(db, "onboarding", column.name)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := db.Exec(`ALTER TABLE onboarding ADD COLUMN ` + column.name + ` ` + column.def); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -355,10 +488,14 @@ func WriteOnboarding(ctx context.Context, db *sql.DB, profile Onboarding) error 
 	if profile.AgentOnboarding {
 		agentVal = 1
 	}
+	callVal := 0
+	if profile.CallEnabled {
+		callVal = 1
+	}
 	_, err := db.ExecContext(
 		ctx,
-		`INSERT INTO onboarding (user_id, first_name, surname, business_name, category, custom_category, currencies, country, onboarding_state, agent_onboarding, business_logo_url, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO onboarding (user_id, first_name, surname, business_name, category, custom_category, currencies, country, onboarding_state, agent_onboarding, business_logo_url, phone_e164, phone_verified_at, call_consent_at, call_enabled, whatsapp_e164, whatsapp_opted_in_at, whatsapp_consent_at, whatsapp_opted_out_at, timezone, quiet_hours_start, quiet_hours_end, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(user_id) DO UPDATE SET
 			first_name = excluded.first_name,
 			surname = excluded.surname,
@@ -370,42 +507,71 @@ func WriteOnboarding(ctx context.Context, db *sql.DB, profile Onboarding) error 
 			onboarding_state = excluded.onboarding_state,
 			agent_onboarding = excluded.agent_onboarding,
 			business_logo_url = excluded.business_logo_url,
+			phone_e164 = excluded.phone_e164,
+			phone_verified_at = excluded.phone_verified_at,
+			call_consent_at = excluded.call_consent_at,
+			call_enabled = excluded.call_enabled,
+			whatsapp_e164 = excluded.whatsapp_e164,
+			whatsapp_opted_in_at = excluded.whatsapp_opted_in_at,
+			whatsapp_consent_at = excluded.whatsapp_consent_at,
+			whatsapp_opted_out_at = excluded.whatsapp_opted_out_at,
+			timezone = excluded.timezone,
+			quiet_hours_start = excluded.quiet_hours_start,
+			quiet_hours_end = excluded.quiet_hours_end,
 			updated_at = excluded.updated_at`,
 		profile.UserID, profile.FirstName, profile.Surname, profile.BusinessName, profile.Category,
-		profile.CustomCategory, profile.Currencies, profile.Country, profile.State, agentVal, profile.BusinessLogoURL, profile.UpdatedAt,
+		profile.CustomCategory, profile.Currencies, profile.Country, profile.State, agentVal, profile.BusinessLogoURL,
+		profile.Phone, profile.PhoneVerifiedAt, profile.CallConsentAt, callVal, profile.WhatsApp,
+		profile.WhatsAppOptedInAt, profile.WhatsAppConsentAt, profile.WhatsAppOptedOutAt, profile.Timezone,
+		profile.QuietHoursStart, profile.QuietHoursEnd, profile.UpdatedAt,
 	)
 	return err
 }
 
 type Onboarding struct {
-	UserID          string
-	FirstName       string
-	Surname         string
-	BusinessName    string
-	Category        string
-	CustomCategory  string
-	Currencies      string
-	Country         string
-	State           string
-	AgentOnboarding bool
-	BusinessLogoURL string
-	UpdatedAt       string
+	UserID             string
+	FirstName          string
+	Surname            string
+	BusinessName       string
+	Category           string
+	CustomCategory     string
+	Currencies         string
+	Country            string
+	State              string
+	AgentOnboarding    bool
+	BusinessLogoURL    string
+	Phone              string
+	PhoneVerifiedAt    string
+	CallConsentAt      string
+	CallEnabled        bool
+	WhatsApp           string
+	WhatsAppOptedInAt  string
+	WhatsAppConsentAt  string
+	WhatsAppOptedOutAt string
+	Timezone           string
+	QuietHoursStart    string
+	QuietHoursEnd      string
+	UpdatedAt          string
 }
 
 func ReadOnboarding(ctx context.Context, db *sql.DB, userID string) (Onboarding, error) {
 	row := db.QueryRowContext(
 		ctx,
-		`SELECT user_id, first_name, surname, business_name, category, custom_category, currencies, country, onboarding_state, agent_onboarding, business_logo_url, updated_at
+		`SELECT user_id, first_name, surname, business_name, category, custom_category, currencies, country, onboarding_state, agent_onboarding, business_logo_url, phone_e164, phone_verified_at, call_consent_at, call_enabled, whatsapp_e164, whatsapp_opted_in_at, whatsapp_consent_at, whatsapp_opted_out_at, timezone, quiet_hours_start, quiet_hours_end, updated_at
 		 FROM onboarding WHERE user_id = ?`,
 		userID,
 	)
 	var profile Onboarding
-	var agentVal int
+	var agentVal, callVal int
 	err := row.Scan(
 		&profile.UserID, &profile.FirstName, &profile.Surname, &profile.BusinessName, &profile.Category,
-		&profile.CustomCategory, &profile.Currencies, &profile.Country, &profile.State, &agentVal, &profile.BusinessLogoURL, &profile.UpdatedAt,
+		&profile.CustomCategory, &profile.Currencies, &profile.Country, &profile.State, &agentVal, &profile.BusinessLogoURL,
+		&profile.Phone, &profile.PhoneVerifiedAt, &profile.CallConsentAt, &callVal, &profile.WhatsApp,
+		&profile.WhatsAppOptedInAt, &profile.WhatsAppConsentAt, &profile.WhatsAppOptedOutAt, &profile.Timezone,
+		&profile.QuietHoursStart, &profile.QuietHoursEnd, &profile.UpdatedAt,
 	)
 	profile.AgentOnboarding = agentVal != 0
+	profile.CallEnabled = callVal != 0
 	return profile, err
 }
 
@@ -531,20 +697,35 @@ type ThreadState struct {
 	ID              string
 	Summary         string
 	SummarizedUntil string
+	Activity        string
 	UpdatedAt       string
 }
 
 func ReadThreadState(ctx context.Context, db *sql.DB) (ThreadState, error) {
 	row := db.QueryRowContext(
 		ctx,
-		`SELECT id, summary, summarized_until, updated_at FROM thread_state WHERE id = 'default'`,
+		`SELECT id, summary, summarized_until, activity, updated_at FROM thread_state WHERE id = 'default'`,
 	)
 	var state ThreadState
-	err := row.Scan(&state.ID, &state.Summary, &state.SummarizedUntil, &state.UpdatedAt)
+	err := row.Scan(&state.ID, &state.Summary, &state.SummarizedUntil, &state.Activity, &state.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return ThreadState{ID: "default"}, nil
 	}
 	return state, err
+}
+
+func SetThreadActivity(ctx context.Context, db *sql.DB, activity string) error {
+	if db == nil {
+		return nil
+	}
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO thread_state (id, summary, summarized_until, activity, updated_at)
+		 VALUES ('default', '', '', ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET activity = excluded.activity`,
+		activity, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
 }
 
 func WriteThreadState(ctx context.Context, db *sql.DB, state ThreadState) error {
@@ -553,13 +734,13 @@ func WriteThreadState(ctx context.Context, db *sql.DB, state ThreadState) error 
 	}
 	_, err := db.ExecContext(
 		ctx,
-		`INSERT INTO thread_state (id, summary, summarized_until, updated_at)
-		 VALUES (?, ?, ?, ?)
+		`INSERT INTO thread_state (id, summary, summarized_until, activity, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			summary = excluded.summary,
 			summarized_until = excluded.summarized_until,
 			updated_at = excluded.updated_at`,
-		state.ID, state.Summary, state.SummarizedUntil, state.UpdatedAt,
+		state.ID, state.Summary, state.SummarizedUntil, state.Activity, state.UpdatedAt,
 	)
 	return err
 }
@@ -708,4 +889,405 @@ func ResolvePendingApproval(ctx context.Context, db *sql.DB, id, status string) 
 
 func DataDir(path string) error {
 	return os.MkdirAll(path, 0o755)
+}
+
+func SetContact(ctx context.Context, db *sql.DB, userID, phone, whatsapp, timezone, quietStart, quietEnd string, callConsent, whatsappConsent bool) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	callAt := ""
+	if callConsent {
+		callAt = now
+	}
+	whatsappAt := ""
+	if whatsappConsent {
+		whatsappAt = now
+	}
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE onboarding SET phone_e164 = ?, whatsapp_e164 = ?, timezone = ?, quiet_hours_start = ?, quiet_hours_end = ?, call_consent_at = ?, whatsapp_consent_at = ?, updated_at = ? WHERE user_id = ?`,
+		phone, whatsapp, timezone, quietStart, quietEnd, callAt, whatsappAt, now, userID,
+	)
+	return err
+}
+
+func SetPhoneVerified(ctx context.Context, db *sql.DB, userID string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := db.ExecContext(ctx, `UPDATE onboarding SET phone_verified_at = ?, updated_at = ? WHERE user_id = ?`, now, now, userID)
+	return err
+}
+
+func SetCallEnabled(ctx context.Context, db *sql.DB, userID string, enabled bool) error {
+	value := 0
+	if enabled {
+		value = 1
+	}
+	_, err := db.ExecContext(ctx, `UPDATE onboarding SET call_enabled = ?, updated_at = ? WHERE user_id = ?`, value, time.Now().UTC().Format(time.RFC3339Nano), userID)
+	return err
+}
+
+func SetWhatsAppOptIn(ctx context.Context, db *sql.DB, userID string, optedIn bool) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if optedIn {
+		_, err := db.ExecContext(ctx, `UPDATE onboarding SET whatsapp_opted_in_at = ?, whatsapp_opted_out_at = '', updated_at = ? WHERE user_id = ?`, now, now, userID)
+		return err
+	}
+	_, err := db.ExecContext(ctx, `UPDATE onboarding SET whatsapp_opted_out_at = ?, updated_at = ? WHERE user_id = ?`, now, now, userID)
+	return err
+}
+
+func SetWhatsAppOptedOut(ctx context.Context, db *sql.DB, userID string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := db.ExecContext(ctx, `UPDATE onboarding SET whatsapp_opted_out_at = ?, whatsapp_opted_in_at = '', updated_at = ? WHERE user_id = ?`, now, now, userID)
+	return err
+}
+
+type CallLog struct {
+	ID              string `json:"id"`
+	ProviderSID     string `json:"provider_sid"`
+	To              string `json:"to"`
+	Reason          string `json:"reason"`
+	Urgency         string `json:"urgency"`
+	Status          string `json:"status"`
+	DurationSeconds int    `json:"duration_seconds"`
+	Error           string `json:"error"`
+	CreatedAt       string `json:"created_at"`
+}
+
+func InsertCallLog(ctx context.Context, db *sql.DB, log CallLog) error {
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO call_logs (id, provider_sid, to_e164, reason, urgency, status, duration_seconds, error, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		log.ID, log.ProviderSID, log.To, log.Reason, log.Urgency, log.Status, log.DurationSeconds, log.Error, log.CreatedAt,
+	)
+	return err
+}
+
+func UpdateCallLogStatus(ctx context.Context, db *sql.DB, providerSID, status string, duration int, errMsg string) error {
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE call_logs SET status = ?, duration_seconds = ?, error = ? WHERE provider_sid = ?`,
+		status, duration, errMsg, providerSID,
+	)
+	return err
+}
+
+type WhatsAppThread struct {
+	ID              string `json:"id"`
+	WaID            string `json:"wa_id"`
+	DisplayName     string `json:"display_name"`
+	LastInboundAt   string `json:"last_inbound_at"`
+	WindowExpiresAt string `json:"window_expires_at"`
+	CreatedAt       string `json:"created_at"`
+}
+
+func UpsertWhatsAppThread(ctx context.Context, db *sql.DB, thread WhatsAppThread) (WhatsAppThread, error) {
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO whatsapp_threads (id, wa_id, display_name, last_inbound_at, window_expires_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(wa_id) DO UPDATE SET
+			display_name = excluded.display_name,
+			last_inbound_at = excluded.last_inbound_at,
+			window_expires_at = excluded.window_expires_at`,
+		thread.ID, thread.WaID, thread.DisplayName, thread.LastInboundAt, thread.WindowExpiresAt, thread.CreatedAt,
+	)
+	if err != nil {
+		return WhatsAppThread{}, err
+	}
+	return WhatsAppThreadByWaID(ctx, db, thread.WaID)
+}
+
+func WhatsAppThreadByWaID(ctx context.Context, db *sql.DB, waID string) (WhatsAppThread, error) {
+	row := db.QueryRowContext(
+		ctx,
+		`SELECT id, wa_id, display_name, last_inbound_at, window_expires_at, created_at FROM whatsapp_threads WHERE wa_id = ?`,
+		waID,
+	)
+	var thread WhatsAppThread
+	err := row.Scan(&thread.ID, &thread.WaID, &thread.DisplayName, &thread.LastInboundAt, &thread.WindowExpiresAt, &thread.CreatedAt)
+	return thread, err
+}
+
+func WhatsAppThreadByID(ctx context.Context, db *sql.DB, id string) (WhatsAppThread, error) {
+	row := db.QueryRowContext(
+		ctx,
+		`SELECT id, wa_id, display_name, last_inbound_at, window_expires_at, created_at FROM whatsapp_threads WHERE id = ?`,
+		id,
+	)
+	var thread WhatsAppThread
+	err := row.Scan(&thread.ID, &thread.WaID, &thread.DisplayName, &thread.LastInboundAt, &thread.WindowExpiresAt, &thread.CreatedAt)
+	return thread, err
+}
+
+type WhatsAppMessage struct {
+	ID           string `json:"id"`
+	ThreadID     string `json:"thread_id"`
+	Direction    string `json:"direction"`
+	ProviderSID  string `json:"provider_sid"`
+	From         string `json:"from"`
+	To           string `json:"to"`
+	Body         string `json:"body"`
+	TemplateName string `json:"template_name"`
+	Status       string `json:"status"`
+	Error        string `json:"error"`
+	CreatedAt    string `json:"created_at"`
+}
+
+func InsertWhatsAppMessage(ctx context.Context, db *sql.DB, msg WhatsAppMessage) error {
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO whatsapp_messages (id, thread_id, direction, provider_sid, from_e164, to_e164, body, template_name, status, error, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.ThreadID, msg.Direction, msg.ProviderSID, msg.From, msg.To, msg.Body, msg.TemplateName, msg.Status, msg.Error, msg.CreatedAt,
+	)
+	return err
+}
+
+func UpdateWhatsAppMessageStatus(ctx context.Context, db *sql.DB, providerSID, status, errMsg string) error {
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE whatsapp_messages SET status = ?, error = ? WHERE provider_sid = ?`,
+		status, errMsg, providerSID,
+	)
+	return err
+}
+
+func ClearPhoneVerification(ctx context.Context, db *sql.DB, userID string) error {
+	_, err := db.ExecContext(ctx, `UPDATE onboarding SET phone_verified_at = '', updated_at = ? WHERE user_id = ?`, time.Now().UTC().Format(time.RFC3339Nano), userID)
+	return err
+}
+
+func ClearWhatsAppOptIn(ctx context.Context, db *sql.DB, userID string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := db.ExecContext(ctx, `UPDATE onboarding SET whatsapp_opted_in_at = '', updated_at = ? WHERE user_id = ?`, now, userID)
+	return err
+}
+
+func CountRecentCalls(ctx context.Context, db *sql.DB, since string) (int, error) {
+	var count int
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM call_logs WHERE created_at >= ?`, since).Scan(&count)
+	return count, err
+}
+
+func HasRecentCall(ctx context.Context, db *sql.DB, since string) (bool, error) {
+	var count int
+	err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM call_logs WHERE created_at >= ?`, since).Scan(&count)
+	return count > 0, err
+}
+
+type InboxItem struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	Action      string `json:"action"`
+	Urgency     string `json:"urgency"`
+	Status      string `json:"status"`
+	Source      string `json:"source"`
+	DueAt       string `json:"due_at"`
+	RoutineID   string `json:"routine_id"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+	CompletedAt string `json:"completed_at"`
+}
+
+func InsertInboxItem(ctx context.Context, db *sql.DB, item InboxItem) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if item.CreatedAt == "" {
+		item.CreatedAt = now
+	}
+	if item.UpdatedAt == "" {
+		item.UpdatedAt = now
+	}
+	if item.Status == "" {
+		item.Status = "open"
+	}
+	if item.Urgency == "" {
+		item.Urgency = "normal"
+	}
+	if item.Action == "" {
+		item.Action = "Check"
+	}
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO inbox_items (id, title, body, action, urgency, status, source, due_at, routine_id, created_at, updated_at, completed_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.Title, item.Body, item.Action, item.Urgency, item.Status, item.Source, item.DueAt, item.RoutineID, item.CreatedAt, item.UpdatedAt, item.CompletedAt,
+	)
+	return err
+}
+
+func ListInboxItems(ctx context.Context, db *sql.DB, filter string) ([]InboxItem, error) {
+	query := `SELECT id, title, body, action, urgency, status, source, due_at, routine_id, created_at, updated_at, completed_at FROM inbox_items`
+	switch filter {
+	case "open":
+		query += ` WHERE status IN ('open', 'in_progress')`
+	case "done":
+		query += ` WHERE status IN ('done', 'dismissed')`
+	}
+	query += ` ORDER BY CASE urgency WHEN 'urgent' THEN 0 ELSE 1 END, created_at DESC`
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]InboxItem, 0)
+	for rows.Next() {
+		var item InboxItem
+		if err := rows.Scan(&item.ID, &item.Title, &item.Body, &item.Action, &item.Urgency, &item.Status, &item.Source, &item.DueAt, &item.RoutineID, &item.CreatedAt, &item.UpdatedAt, &item.CompletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func ReadInboxItem(ctx context.Context, db *sql.DB, id string) (InboxItem, error) {
+	row := db.QueryRowContext(
+		ctx,
+		`SELECT id, title, body, action, urgency, status, source, due_at, routine_id, created_at, updated_at, completed_at FROM inbox_items WHERE id = ?`,
+		id,
+	)
+	var item InboxItem
+	err := row.Scan(&item.ID, &item.Title, &item.Body, &item.Action, &item.Urgency, &item.Status, &item.Source, &item.DueAt, &item.RoutineID, &item.CreatedAt, &item.UpdatedAt, &item.CompletedAt)
+	return item, err
+}
+
+func UpdateInboxStatus(ctx context.Context, db *sql.DB, id, status string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	completed := ""
+	if status == "done" || status == "dismissed" {
+		completed = now
+	}
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE inbox_items SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?`,
+		status, now, completed, id,
+	)
+	return err
+}
+
+type Routine struct {
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Instructions string `json:"instructions"`
+	Schedule     string `json:"schedule"`
+	Cron         string `json:"cron"`
+	Timezone     string `json:"timezone"`
+	Status       string `json:"status"`
+	NextRunAt    string `json:"next_run_at"`
+	LastRunAt    string `json:"last_run_at"`
+	LastStatus   string `json:"last_status"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+func InsertRoutine(ctx context.Context, db *sql.DB, routine Routine) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if routine.CreatedAt == "" {
+		routine.CreatedAt = now
+	}
+	if routine.UpdatedAt == "" {
+		routine.UpdatedAt = now
+	}
+	if routine.Status == "" {
+		routine.Status = "active"
+	}
+	if routine.Timezone == "" {
+		routine.Timezone = "Africa/Johannesburg"
+	}
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO routines (id, title, instructions, schedule, cron, timezone, status, next_run_at, last_run_at, last_status, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		routine.ID, routine.Title, routine.Instructions, routine.Schedule, routine.Cron, routine.Timezone, routine.Status, routine.NextRunAt, routine.LastRunAt, routine.LastStatus, routine.CreatedAt, routine.UpdatedAt,
+	)
+	return err
+}
+
+func ListRoutines(ctx context.Context, db *sql.DB) ([]Routine, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT id, title, instructions, schedule, cron, timezone, status, next_run_at, last_run_at, last_status, created_at, updated_at FROM routines ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Routine, 0)
+	for rows.Next() {
+		var item Routine
+		if err := rows.Scan(&item.ID, &item.Title, &item.Instructions, &item.Schedule, &item.Cron, &item.Timezone, &item.Status, &item.NextRunAt, &item.LastRunAt, &item.LastStatus, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func ReadRoutine(ctx context.Context, db *sql.DB, id string) (Routine, error) {
+	row := db.QueryRowContext(
+		ctx,
+		`SELECT id, title, instructions, schedule, cron, timezone, status, next_run_at, last_run_at, last_status, created_at, updated_at FROM routines WHERE id = ?`,
+		id,
+	)
+	var item Routine
+	err := row.Scan(&item.ID, &item.Title, &item.Instructions, &item.Schedule, &item.Cron, &item.Timezone, &item.Status, &item.NextRunAt, &item.LastRunAt, &item.LastStatus, &item.CreatedAt, &item.UpdatedAt)
+	return item, err
+}
+
+func UpdateRoutineStatus(ctx context.Context, db *sql.DB, id, status string) error {
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE routines SET status = ?, updated_at = ? WHERE id = ?`,
+		status, time.Now().UTC().Format(time.RFC3339Nano), id,
+	)
+	return err
+}
+
+func UpdateRoutineNextRun(ctx context.Context, db *sql.DB, id, nextRun string) error {
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE routines SET next_run_at = ?, updated_at = ? WHERE id = ?`,
+		nextRun, time.Now().UTC().Format(time.RFC3339Nano), id,
+	)
+	return err
+}
+
+func UpdateRoutineRun(ctx context.Context, db *sql.DB, id, lastRun, nextRun, status string) error {
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE routines SET last_run_at = ?, next_run_at = ?, last_status = ?, updated_at = ? WHERE id = ?`,
+		lastRun, nextRun, status, time.Now().UTC().Format(time.RFC3339Nano), id,
+	)
+	return err
+}
+
+func DeleteRoutine(ctx context.Context, db *sql.DB, id string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM routines WHERE id = ?`, id)
+	return err
+}
+
+func DueRoutines(ctx context.Context, db *sql.DB, now string, limit int) ([]Routine, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT id, title, instructions, schedule, cron, timezone, status, next_run_at, last_run_at, last_status, created_at, updated_at
+		 FROM routines WHERE status = 'active' AND next_run_at != '' AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT ?`,
+		now, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Routine, 0)
+	for rows.Next() {
+		var item Routine
+		if err := rows.Scan(&item.ID, &item.Title, &item.Instructions, &item.Schedule, &item.Cron, &item.Timezone, &item.Status, &item.NextRunAt, &item.LastRunAt, &item.LastStatus, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }

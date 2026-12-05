@@ -1,0 +1,155 @@
+name: Deploy API
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/api/**"
+      - ".github/workflows/deploy-api.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-north-1
+  DEPLOY_BUCKET: argus-deploy-660659242753-eu-north-1
+  API_INSTANCE_ID: i-06f4f9e4f071408a4
+  CLOUDFLARE_ZONE_ID: 380ae565950c3b1cca128f3b8463ca09
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      API_ENV_FILE: ${{ secrets.API_ENV_FILE }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/api/go.mod
+          cache-dependency-path: apps/api/go.sum
+
+      - name: Build
+        working-directory: apps/api
+        run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/argus-api" ./cmd/api
+
+      - name: Package release
+        run: |
+          if [ -z "$API_ENV_FILE" ]; then
+            echo "API_ENV_FILE secret is required"
+            exit 1
+          fi
+          mkdir -p /tmp/argus-package
+          cp "$GITHUB_WORKSPACE/argus-api" /tmp/argus-package/api
+          cp apps/api/deploy/argus-api.service /tmp/argus-package/argus-api.service
+          cp apps/api/deploy/nginx-api.conf /tmp/argus-package/nginx-api.conf
+          printf '%s\n' "$API_ENV_FILE" > /tmp/argus-package/api.env
+          chmod 600 /tmp/argus-package/api.env
+          tar -czf /tmp/argus-api.tgz -C /tmp/argus-package .
+          aws s3 cp /tmp/argus-api.tgz "s3://$DEPLOY_BUCKET/argus-api/${{ github.sha }}.tgz" --region "$AWS_REGION" --only-show-errors
+
+      - name: Deploy through SSM
+        run: |
+          artifact_uri="s3://$DEPLOY_BUCKET/argus-api/${{ github.sha }}.tgz"
+          remote_command=$(cat <<EOF
+          set -eu
+          install -d -m 0755 /opt/argus /opt/argus/data/tenants
+          if ! id argus >/dev/null 2>&1; then
+            useradd --system --home-dir /opt/argus --shell /usr/sbin/nologin argus
+          fi
+          aws s3 cp '$artifact_uri' /tmp/argus-api.tgz --region '$AWS_REGION' --only-show-errors
+          rm -rf /tmp/argus-package
+          mkdir -p /tmp/argus-package
+          tar -xzf /tmp/argus-api.tgz -C /tmp/argus-package
+          install -m 0755 /tmp/argus-package/api /opt/argus/api
+          install -m 0600 /tmp/argus-package/api.env /opt/argus/api.env
+          chown argus:argus /opt/argus/api.env
+          install -m 0644 /tmp/argus-package/argus-api.service /etc/systemd/system/argus-api.service
+          install -m 0644 /tmp/argus-package/nginx-api.conf /etc/nginx/sites-available/api.anyscapelabs.com
+          ln -sf /etc/nginx/sites-available/api.anyscapelabs.com /etc/nginx/sites-enabled/api.anyscapelabs.com
+          nginx -t
+          systemctl daemon-reload
+          systemctl enable argus-api
+          systemctl restart argus-api
+          systemctl reload nginx || systemctl restart nginx
+          curl -fsS http://127.0.0.1:8080/v1/health
+          EOF
+          )
+          parameters=$(python3 -c 'import json,sys; print(json.dumps({"commands":[sys.argv[1]]}))' "$remote_command")
+          command_id=$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --instance-ids "$API_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy Argus API ${{ github.sha }}" \
+            --timeout-seconds 600 \
+            --parameters "$parameters" \
+            --query Command.CommandId \
+            --output text)
+          status=Pending
+          for _ in $(seq 1 120); do
+            status=$(aws ssm get-command-invocation \
+              --region "$AWS_REGION" \
+              --command-id "$command_id" \
+              --instance-id "$API_INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null || true)
+            case "$status" in
+              Success|Cancelled|Failed|TimedOut) break ;;
+            esac
+            sleep 5
+          done
+          aws ssm get-command-invocation \
+            --region "$AWS_REGION" \
+            --command-id "$command_id" \
+            --instance-id "$API_INSTANCE_ID" \
+            --query '[Status,StandardOutputContent,StandardErrorContent]' \
+            --output text
+          [ "$status" = Success ]
+
+      - name: Resolve public IP
+        run: |
+          PUBLIC_IP=$(aws ec2 describe-instances \
+            --region "$AWS_REGION" \
+            --instance-ids "$API_INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' \
+            --output text)
+          echo "api_public_ip=$PUBLIC_IP" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upsert API DNS
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: |
+          PUBLIC_IP=$(aws ec2 describe-instances \
+            --region "$AWS_REGION" \
+            --instance-ids "$API_INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' \
+            --output text)
+          RECORD=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/dns_records?name=api.anyscapelabs.com")
+          RECORD_ID=$(printf '%s' "$RECORD" | python3 -c "import sys,json; r=json.load(sys.stdin)['result']; print(r[0]['id'] if r else '')")
+          if [ -n "$RECORD_ID" ]; then
+            curl -fsS -X PATCH \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              -H 'Content-Type: application/json' \
+              --data "{\"type\":\"A\",\"name\":\"api.anyscapelabs.com\",\"content\":\"$PUBLIC_IP\",\"proxied\":true,\"ttl\":1}" \
+              "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/dns_records/$RECORD_ID"
+          else
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              -H 'Content-Type: application/json' \
+              --data "{\"type\":\"A\",\"name\":\"api.anyscapelabs.com\",\"content\":\"$PUBLIC_IP\",\"proxied\":true,\"ttl\":1}" \
+              "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/dns_records"
+          fi
+
+      - name: Health check
+        run: curl -fsS https://api.anyscapelabs.com/v1/health

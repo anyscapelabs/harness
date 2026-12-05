@@ -357,12 +357,15 @@ func (s *Service) logLogin(ctx context.Context, user store.User, created bool, i
 }
 
 func nextPathFor(user store.User, created bool, flowToken string) string {
-	if created || user.OnboardingState == "signed_up" || user.OnboardingState == "about_done" || user.OnboardingState == "business_done" {
+	if created || user.OnboardingState == "signed_up" || user.OnboardingState == "about_done" || user.OnboardingState == "business_done" || user.OnboardingState == "contact_done" {
 		step := "about"
 		if user.OnboardingState == "about_done" {
 			step = "business"
 		}
 		if user.OnboardingState == "business_done" {
+			step = "contact"
+		}
+		if user.OnboardingState == "contact_done" {
 			step = "ready"
 		}
 		return "/setup?step=" + step + "&flow=" + flowToken

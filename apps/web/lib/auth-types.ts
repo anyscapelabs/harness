@@ -38,6 +38,9 @@ export type ChatMessage = {
     | "approval_card"
     | "channel_source_card"
     | "document_card"
+    | "draft_reply_card"
+    | "whatsapp_draft_card"
+    | "call_card"
     | "hidden";
   content: string;
   tool_name?: string;
@@ -58,6 +61,7 @@ export type ChatStateResponse = {
   agent_onboarding: boolean;
   just_seeded?: boolean;
   job_active?: boolean;
+  activity?: string;
   first_name: string;
   business_name: string;
   messages: ChatMessage[];
@@ -74,4 +78,51 @@ export type ConnectIntegrationResponse = {
   provider: string;
   status: string;
   auth_url?: string;
+};
+
+export type ContactStatus = {
+  phone: string;
+  phone_verified: boolean;
+  call_consent: boolean;
+  call_enabled: boolean;
+  whatsapp: string;
+  whatsapp_opted_in: boolean;
+  whatsapp_consent: boolean;
+  whatsapp_pending: boolean;
+  timezone: string;
+  quiet_hours_start: string;
+  quiet_hours_end: string;
+  calls_available: boolean;
+  whatsapp_available: boolean;
+  whatsapp_instructions?: string;
+};
+
+export type InboxItem = {
+  id: string;
+  title: string;
+  body: string;
+  action: string;
+  urgency: "normal" | "urgent";
+  status: "open" | "in_progress" | "done" | "dismissed";
+  source: string;
+  due_at: string;
+  routine_id: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string;
+};
+
+export type Routine = {
+  id: string;
+  title: string;
+  instructions: string;
+  schedule: string;
+  cron: string;
+  timezone: string;
+  status: "active" | "paused";
+  next_run_at: string;
+  last_run_at: string;
+  last_status: string;
+  created_at: string;
+  updated_at: string;
 };

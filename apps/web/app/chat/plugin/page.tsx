@@ -1,3 +1,11 @@
+import { Suspense } from "react";
+
+import PluginClient from "./plugin-client";
+
 export default function PluginPage() {
-  return <main className="flex flex-1 flex-col p-4" />;
+  return (
+    <Suspense>
+      <PluginClient />
+    </Suspense>
+  );
 }

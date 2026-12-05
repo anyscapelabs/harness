@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useAuth, useSignIn } from "@clerk/react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -8,6 +8,7 @@ import { FcGoogle } from "react-icons/fc";
 
 import { useMe, useStartEmail, useVerifyEmail } from "@/hooks/use-auth";
 import { IosSpinner } from "@/components/ios-spinner";
+import { useToast } from "@/components/toast";
 import { getDeviceId, getDeviceName } from "@/lib/device";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -28,7 +29,8 @@ function AuthPageInner() {
   const [step, setStep] = useState<"email" | "otp">("email");
   const [navigating, setNavigating] = useState(false);
   const [googlePending, setGooglePending] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const { showToast } = useToast();
+  const sessionErrorShown = useRef<string | null>(null);
   const oauthPending = searchParams.get("oauth") === "1";
   const me = useMe(Boolean(authLoaded && isSignedIn), oauthPending);
   const restoringSession = Boolean(authLoaded && isSignedIn && !me.isError);
@@ -45,8 +47,19 @@ function AuthPageInner() {
     }
   }, [me.data, me.isError, router]);
 
+  useEffect(() => {
+    if (!sessionError) {
+      sessionErrorShown.current = null;
+      return;
+    }
+    if (sessionErrorShown.current === sessionError) {
+      return;
+    }
+    sessionErrorShown.current = sessionError;
+    showToast(`Signed in, but could not load your account (${sessionError}).`);
+  }, [sessionError, showToast]);
+
   const handleSubmit = async () => {
-    setAuthError(null);
     if (step === "email") {
       if (!EMAIL_PATTERN.test(email.trim()) || startEmail.isPending) {
         return;
@@ -60,7 +73,7 @@ function AuthPageInner() {
         setChallengeId(result.challenge_id);
         setStep("otp");
       } catch (err) {
-        setAuthError(err instanceof Error ? err.message : "Unable to send verification code");
+        showToast(err instanceof Error ? err.message : "Unable to send verification code");
       }
       return;
     }
@@ -93,19 +106,19 @@ function AuthPageInner() {
       const { error: ticketError } = await signIn.ticket({ ticket: result.ticket });
       if (ticketError) {
         setNavigating(false);
-        setAuthError(ticketError.longMessage || ticketError.message || "Unable to sign in");
+        showToast(ticketError.longMessage || ticketError.message || "Unable to sign in");
         return;
       }
       const { error: finalizeError } = await signIn.finalize();
       if (finalizeError) {
         setNavigating(false);
-        setAuthError(finalizeError.longMessage || finalizeError.message || "Unable to complete sign in");
+        showToast(finalizeError.longMessage || finalizeError.message || "Unable to complete sign in");
         return;
       }
       router.replace(result.next_path);
     } catch (err) {
       setNavigating(false);
-      setAuthError(err instanceof Error ? err.message : "Unable to verify code");
+      showToast(err instanceof Error ? err.message : "Unable to verify code");
     }
   };
 
@@ -113,7 +126,6 @@ function AuthPageInner() {
     if (!authLoaded || !signIn || googlePending) {
       return;
     }
-    setAuthError(null);
     setGooglePending(true);
     try {
       if (isSignedIn) {
@@ -129,11 +141,11 @@ function AuthPageInner() {
       });
       if (error) {
         setGooglePending(false);
-        setAuthError(error.longMessage || error.message || "Unable to continue with Google");
+        showToast(error.longMessage || error.message || "Unable to continue with Google");
       }
     } catch (err) {
       setGooglePending(false);
-      setAuthError(err instanceof Error ? err.message : "Unable to continue with Google");
+      showToast(err instanceof Error ? err.message : "Unable to continue with Google");
     }
   };
 
@@ -152,9 +164,6 @@ function AuthPageInner() {
           </p>
           {sessionError ? (
             <div className="mt-6 flex w-80 flex-col items-center gap-3">
-              <p role="alert" className="text-sm text-red-500">
-                Signed in, but couldn&apos;t load your account ({sessionError}).
-              </p>
               <button
                 type="button"
                 onClick={() => me.refetch()}
@@ -238,11 +247,6 @@ function AuthPageInner() {
                   <span>{step === "otp" ? "Enter" : "Continue"}</span>
                 )}
               </motion.button>
-              {authError && (
-                <p role="alert" className="mt-3 w-80 text-center text-xs text-red-500">
-                  {authError}
-                </p>
-              )}
               <p className="mt-4 w-80 text-center text-xs text-subtle">
                 By continuing, you agree to our{" "}
                 <a

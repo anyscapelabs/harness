@@ -65,6 +65,24 @@ func OneOf(value string, allowed []string) (string, bool) {
 	return "", false
 }
 
+func Phone(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	value = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(value)
+	if !strings.HasPrefix(value, "+") {
+		return "", false
+	}
+	digits := value[1:]
+	if len(digits) < 8 || len(digits) > 15 {
+		return "", false
+	}
+	for _, r := range digits {
+		if !unicode.IsDigit(r) {
+			return "", false
+		}
+	}
+	return "+" + digits, true
+}
+
 func DeviceID(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 	if len(value) < 8 || len(value) > 128 {

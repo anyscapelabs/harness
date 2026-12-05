@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"argus-harness/apps/api/internal/composio"
+	"argus-harness/apps/api/internal/contact"
 	"argus-harness/apps/api/internal/documents"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/memory"
+	"argus-harness/apps/api/internal/schedule"
 	"argus-harness/apps/api/internal/search"
 	"argus-harness/apps/api/internal/tenant"
 )
@@ -29,6 +31,7 @@ type Runner struct {
 	memory    *memory.Service
 	search    *search.Exa
 	documents *documents.Service
+	contact   *contact.Service
 	http      *http.Client
 }
 
@@ -41,6 +44,7 @@ type RunInput struct {
 	History       []tenant.ChatMessage
 	Integrations  []tenant.Integration
 	Directive     string
+	Acknowledge   bool
 }
 
 type chatMessage struct {
@@ -59,13 +63,33 @@ type toolCall struct {
 	} `json:"function"`
 }
 
+type modelReply struct {
+	Activity  string     `json:"activity"`
+	Reply     string     `json:"reply"`
+	ToolCalls []toolCall `json:"tool_calls"`
+}
+
+type modelUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	TotalTokens         int `json:"total_tokens"`
+	InputTokens         int `json:"input_tokens"`
+	OutputTokens        int `json:"output_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+}
+
 var (
 	mdHeaderRe = regexp.MustCompile(`(?m)^#{1,6}\s+`)
 	mdBoldRe   = regexp.MustCompile(`\*\*(.*?)\*\*|__(.*?)__`)
 	mdBulletRe = regexp.MustCompile(`(?m)^\s*[-*]\s+`)
 )
 
-func NewRunner(baseURL, apiKey, model string, composioClient *composio.Client, memoryService *memory.Service, exaSearch *search.Exa, docService *documents.Service) *Runner {
+func NewRunner(baseURL, apiKey, model string, composioClient *composio.Client, memoryService *memory.Service, exaSearch *search.Exa, docService *documents.Service, contactService *contact.Service) *Runner {
 	return &Runner{
 		baseURL:   strings.TrimRight(baseURL, "/"),
 		apiKey:    strings.TrimSpace(apiKey),
@@ -74,8 +98,23 @@ func NewRunner(baseURL, apiKey, model string, composioClient *composio.Client, m
 		memory:    memoryService,
 		search:    exaSearch,
 		documents: docService,
+		contact:   contactService,
 		http:      &http.Client{Timeout: 60 * time.Second},
 	}
+}
+
+func updateActivity(ctx context.Context, db *sql.DB, text string) {
+	if db == nil {
+		return
+	}
+	text = strings.TrimSpace(cleanPlainText(text))
+	if text == "" {
+		return
+	}
+	if len(text) > 240 {
+		text = strings.TrimSpace(text[:237]) + "..."
+	}
+	_ = tenant.SetThreadActivity(ctx, db, text)
 }
 
 func (r *Runner) Configured() bool {
@@ -87,9 +126,14 @@ func (r *Runner) Run(ctx context.Context, db *sql.DB, input RunInput) (string, e
 		return "", errors.New("llm api key is not configured")
 	}
 
+	defer func() { _ = tenant.SetThreadActivity(ctx, db, "") }()
+	systemPrompt := buildSystemPrompt(input.Profile, input.Integrations, input.ThreadSummary, input.Memories, input.Directive)
+	if input.Acknowledge {
+		systemPrompt += "\n\nTask flow: when the user assigns a task that needs tools, your first assistant message must briefly acknowledge what you understood in one short sentence (for example: \"Got it. I'll pull the invoice details and prepare the draft.\"). Put that sentence in the assistant content alongside your first tool calls so it is shown immediately, then do the work. After the tools finish, send your final result as a separate message. Never put the result in the acknowledgment, and never repeat the acknowledgment in your final message."
+	}
 	messages := []chatMessage{{
 		Role:    "system",
-		Content: buildSystemPrompt(input.Profile, input.Integrations, input.ThreadSummary, input.Memories, input.Directive),
+		Content: systemPrompt,
 	}}
 
 	for _, msg := range input.History {
@@ -120,8 +164,9 @@ func (r *Runner) Run(ctx context.Context, db *sql.DB, input RunInput) (string, e
 
 	tools := toolDefinitions()
 	seenCalls := make(map[string]int)
+	acknowledged := false
 	for range 16 {
-		choice, err := r.complete(ctx, messages, tools)
+		choice, err := r.complete(ctx, db, messages, tools)
 		if err != nil {
 			return "", err
 		}
@@ -129,6 +174,18 @@ func (r *Runner) Run(ctx context.Context, db *sql.DB, input RunInput) (string, e
 		if len(choice.ToolCalls) == 0 {
 			content, _ := choice.Content.(string)
 			return cleanPlainText(content), nil
+		}
+
+		if input.Acknowledge && !acknowledged {
+			content, _ := choice.Content.(string)
+			_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+				ID:        id.New("msg"),
+				Role:      "assistant",
+				Kind:      "text",
+				Content:   acknowledgementText(content),
+				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			})
+			acknowledged = true
 		}
 
 		messages = append(messages, chatMessage{
@@ -179,11 +236,25 @@ func (r *Runner) Run(ctx context.Context, db *sql.DB, input RunInput) (string, e
 	return "", errors.New("agent loop exceeded maximum steps")
 }
 
-func (r *Runner) complete(ctx context.Context, messages []chatMessage, tools []map[string]any) (chatMessage, error) {
+func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessage, tools []map[string]any) (chatMessage, error) {
+	if db != nil {
+		allowed, err := tenant.CanUseModelTokens(ctx, db, 1)
+		if err != nil {
+			return chatMessage{}, fmt.Errorf("check token quota: %w", err)
+		}
+		if !allowed {
+			return chatMessage{}, tenant.ErrTokenQuotaExceeded
+		}
+	}
+	withActivity := append([]chatMessage(nil), messages...)
+	if len(withActivity) > 0 && withActivity[0].Role == "system" {
+		system, _ := withActivity[0].Content.(string)
+		withActivity[0].Content = system + "\n\nProtocol: every response MUST be a JSON object with two fields: \"activity\" and \"reply\". \"activity\" is a short, truthful, user-visible live status describing exactly what you are doing right now (for example \"Reading the invoice details\", \"Checking your calendar\", \"Preparing the email draft\"). Never invent work. \"reply\" is your normal assistant text. When using tools, put the normal acknowledgment in \"reply\" and make \"activity\" specific to the work. When the final answer is ready, set \"activity\" to a short truthful status such as \"Finishing up\". Do not put tool-call markup inside \"reply\". Return only the JSON object."
+	}
 	payload, err := json.Marshal(map[string]any{
 		"model":    r.model,
 		"stream":   false,
-		"messages": messages,
+		"messages": withActivity,
 		"tools":    tools,
 	})
 	if err != nil {
@@ -216,6 +287,7 @@ func (r *Runner) complete(ctx context.Context, messages []chatMessage, tools []m
 				ToolCalls []toolCall `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage modelUsage `json:"usage"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
 		return chatMessage{}, err
@@ -223,12 +295,62 @@ func (r *Runner) complete(ctx context.Context, messages []chatMessage, tools []m
 	if len(parsed.Choices) == 0 {
 		return chatMessage{}, errors.New("llm returned no choices")
 	}
+	if db != nil {
+		prompt := parsed.Usage.PromptTokens + parsed.Usage.InputTokens
+		completion := parsed.Usage.CompletionTokens + parsed.Usage.OutputTokens
+		total := parsed.Usage.TotalTokens
+		if total == 0 {
+			total = prompt + completion
+		}
+		reportedTotal := total
+		if total == 0 {
+			// Many OpenAI-compatible providers omit usage. Reserve conservatively
+			// from the actual request size so a missing field cannot bypass quota.
+			total = estimateContentTokens(withActivity) + len(parsed.Choices[0].Message.Content)/4 + 1
+			if total < 1 {
+				total = 1
+			}
+		}
+		if err := tenant.RecordModelUsage(ctx, db, tenant.ModelUsage{
+			PromptTokens:     int64(prompt),
+			CompletionTokens: int64(completion),
+			TotalTokens:      int64(total),
+			ReportedTotal:    int64(reportedTotal),
+			CachedTokens:     int64(parsed.Usage.PromptTokensDetails.CachedTokens + parsed.Usage.InputTokensDetails.CachedTokens),
+			Estimated:        reportedTotal == 0,
+			RequestID:        res.Header.Get("X-Request-ID"),
+			Model:            r.model,
+			Status:           "success",
+		}); err != nil {
+			return chatMessage{}, fmt.Errorf("record model usage: %w", err)
+		}
+	}
 	msg := parsed.Choices[0].Message
+	rawContent := strings.TrimSpace(msg.Content)
+	var model modelReply
+	if rawContent != "" && json.Unmarshal([]byte(rawContent), &model) == nil {
+		if model.Activity != "" {
+			updateActivity(ctx, db, model.Activity)
+		}
+		msg.Content = model.Reply
+		if len(model.ToolCalls) > 0 {
+			msg.ToolCalls = model.ToolCalls
+		}
+	}
 	return chatMessage{
 		Role:      msg.Role,
 		Content:   msg.Content,
 		ToolCalls: msg.ToolCalls,
 	}, nil
+}
+
+func estimateContentTokens(messages []chatMessage) int {
+	var b strings.Builder
+	for _, msg := range messages {
+		encoded, _ := json.Marshal(msg.Content)
+		b.Write(encoded)
+	}
+	return len(b.String()) / 4
 }
 
 func (r *Runner) Summarize(ctx context.Context, previousSummary string, older []tenant.ChatMessage) (string, error) {
@@ -251,10 +373,10 @@ func (r *Runner) Summarize(ctx context.Context, previousSummary string, older []
 		b.WriteString(msg.Content)
 		b.WriteString("\n")
 	}
-	choice, err := r.complete(ctx, []chatMessage{
+	choice, err := r.complete(ctx, nil, []chatMessage{
 		{
 			Role:    "system",
-			Content: "Compress the conversation into a concise, factual plain-text summary (under 180 words) preserving user preferences, customers, finances, catalogs, connected apps, and open tasks.",
+			Content: `Compress the conversation into a concise, factual summary (under 180 words) preserving user preferences, customers, finances, catalogs, connected apps, and open tasks. Return a JSON object {"activity":"Summarizing earlier conversation","reply":"summary"}; no markdown.`,
 		},
 		{
 			Role:    "user",
@@ -329,6 +451,12 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || strings.TrimSpace(args.ToolSlug) == "" {
 			return `{"error":"tool_slug is required"}`, false
 		}
+		if composio.IsEmailSendTool(args.ToolSlug) {
+			return `{"error":"email cannot be sent directly. Call draft_email with to, subject, and body; the user reviews the draft and the app sends it."}`, false
+		}
+		if composio.IsWhatsAppTool(args.ToolSlug) {
+			return `{"error":"WhatsApp messages cannot be sent directly. Call draft_whatsapp with to and body; the user reviews the draft and the app sends it."}`, false
+		}
 		if requiresPermissionCheck(args.ToolSlug) {
 			action := classifyAction(args.ToolSlug)
 			mode, _ := tenant.ReadToolPermission(ctx, db, action)
@@ -372,6 +500,260 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
 		}
 		return out, false
+
+	case "draft_email":
+		var args struct {
+			To      string `json:"to"`
+			Subject string `json:"subject"`
+			Body    string `json:"body"`
+			CC      string `json:"cc"`
+			BCC     string `json:"bcc"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return `{"error":"invalid email draft"}`, false
+		}
+		args.To = strings.TrimSpace(args.To)
+		args.Subject = strings.TrimSpace(args.Subject)
+		if args.To == "" || args.Subject == "" || strings.TrimSpace(args.Body) == "" {
+			return `{"error":"to, subject, and body are required"}`, false
+		}
+		draftID := id.New("msg")
+		providers := make([]string, 0, len(input.Integrations))
+		for _, item := range input.Integrations {
+			if item.Status == "connected" {
+				providers = append(providers, item.Provider)
+			}
+		}
+		cardPayload, _ := json.Marshal(map[string]any{
+			"draft_id":  draftID,
+			"to":        args.To,
+			"subject":   args.Subject,
+			"body":      args.Body,
+			"cc":        strings.TrimSpace(args.CC),
+			"bcc":       strings.TrimSpace(args.BCC),
+			"tool_slug": composio.SendEmailToolFor(providers),
+			"status":    "draft",
+		})
+		_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+			ID:         draftID,
+			Role:       "assistant",
+			Kind:       "draft_reply_card",
+			Content:    fmt.Sprintf("Prepared an email draft to %s.", args.To),
+			ToolName:   "draft_email",
+			ToolCallID: tc.ID,
+			Payload:    string(cardPayload),
+			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		return fmt.Sprintf(`{"status":"awaiting_send","draft_id":%q,"to":%q,"note":"The draft card is shown to the user. Ask them to review it and press Send; the app sends it."}`, draftID, args.To), true
+
+	case "draft_whatsapp":
+		var args struct {
+			To           string `json:"to"`
+			Body         string `json:"body"`
+			ThreadID     string `json:"thread_id"`
+			TemplateName string `json:"template_name"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return `{"error":"invalid WhatsApp draft"}`, false
+		}
+		args.To = strings.TrimSpace(args.To)
+		args.Body = strings.TrimSpace(args.Body)
+		if args.To == "" {
+			args.To = input.Profile.WhatsApp
+		}
+		if args.To == "" || args.Body == "" {
+			return `{"error":"to and body are required"}`, false
+		}
+		draftID := id.New("msg")
+		payload := map[string]any{
+			"draft_id":      draftID,
+			"to":            args.To,
+			"body":          args.Body,
+			"thread_id":     strings.TrimSpace(args.ThreadID),
+			"template_name": strings.TrimSpace(args.TemplateName),
+			"status":        "draft",
+		}
+		if args.ThreadID != "" {
+			if thread, threadErr := tenant.WhatsAppThreadByID(ctx, db, args.ThreadID); threadErr == nil {
+				payload["window_expires_at"] = thread.WindowExpiresAt
+			}
+		}
+		cardPayload, _ := json.Marshal(payload)
+		_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+			ID:         draftID,
+			Role:       "assistant",
+			Kind:       "whatsapp_draft_card",
+			Content:    fmt.Sprintf("Prepared a WhatsApp draft to %s.", args.To),
+			ToolName:   "draft_whatsapp",
+			ToolCallID: tc.ID,
+			Payload:    string(cardPayload),
+			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		return fmt.Sprintf(`{"status":"awaiting_send","draft_id":%q,"to":%q,"note":"The draft card is shown to the user. Ask them to review it and press Send; the app sends it."}`, draftID, args.To), true
+
+	case "request_owner_call":
+		var args struct {
+			Reason  string `json:"reason"`
+			Urgency string `json:"urgency"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return `{"error":"invalid call request"}`, false
+		}
+		if strings.TrimSpace(args.Message) == "" {
+			return `{"error":"message is required"}`, false
+		}
+		outcome, callErr := r.contact.CallOwner(ctx, db, input.UserID, input.TenantID, input.Profile, args.Reason, args.Urgency, args.Message)
+		status := outcome.Status
+		errText := ""
+		if callErr != nil {
+			status = "failed"
+			errText = callErr.Error()
+		}
+		cardPayload, _ := json.Marshal(map[string]string{
+			"status":  status,
+			"reason":  strings.TrimSpace(args.Reason),
+			"urgency": strings.TrimSpace(args.Urgency),
+			"message": strings.TrimSpace(args.Message),
+			"sid":     outcome.SID,
+			"error":   errText,
+		})
+		_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
+			ID:         id.New("msg"),
+			Role:       "assistant",
+			Kind:       "call_card",
+			Content:    "Requested an urgent call.",
+			ToolName:   "request_owner_call",
+			ToolCallID: tc.ID,
+			Payload:    string(cardPayload),
+			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		if callErr != nil {
+			return fmt.Sprintf(`{"error":%q,"status":"failed"}`, callErr.Error()), true
+		}
+		return fmt.Sprintf(`{"status":%q,"sid":%q}`, outcome.Status, outcome.SID), true
+
+	case "create_inbox_item":
+		var args struct {
+			Title   string `json:"title"`
+			Body    string `json:"body"`
+			Action  string `json:"action"`
+			Urgency string `json:"urgency"`
+			Source  string `json:"source"`
+			DueAt   string `json:"due_at"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return `{"error":"invalid inbox item"}`, false
+		}
+		args.Title = strings.TrimSpace(args.Title)
+		if args.Title == "" {
+			return `{"error":"title is required"}`, false
+		}
+		if args.Action == "" {
+			args.Action = "Check"
+		}
+		if args.Urgency != "urgent" {
+			args.Urgency = "normal"
+		}
+		item := tenant.InboxItem{
+			ID:      id.New("inbox"),
+			Title:   args.Title,
+			Body:    strings.TrimSpace(args.Body),
+			Action:  args.Action,
+			Urgency: args.Urgency,
+			Status:  "open",
+			Source:  strings.TrimSpace(args.Source),
+			DueAt:   strings.TrimSpace(args.DueAt),
+		}
+		if err := tenant.InsertInboxItem(ctx, db, item); err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		encoded, _ := json.Marshal(item)
+		return string(encoded), false
+
+	case "list_inbox":
+		var args struct {
+			Status string `json:"status"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		items, err := tenant.ListInboxItems(ctx, db, args.Status)
+		if err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		encoded, _ := json.Marshal(items)
+		return string(encoded), false
+
+	case "complete_inbox_item":
+		var args struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || strings.TrimSpace(args.ID) == "" {
+			return `{"error":"id is required"}`, false
+		}
+		status := "done"
+		if args.Status == "dismissed" {
+			status = "dismissed"
+		}
+		if err := tenant.UpdateInboxStatus(ctx, db, strings.TrimSpace(args.ID), status); err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		return fmt.Sprintf(`{"status":%q,"id":%q}`, status, args.ID), false
+
+	case "create_routine":
+		var args struct {
+			Title        string `json:"title"`
+			Instructions string `json:"instructions"`
+			Cron         string `json:"cron"`
+			Schedule     string `json:"schedule"`
+			Timezone     string `json:"timezone"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return `{"error":"invalid routine"}`, false
+		}
+		args.Title = strings.TrimSpace(args.Title)
+		args.Instructions = strings.TrimSpace(args.Instructions)
+		args.Cron = strings.TrimSpace(args.Cron)
+		if args.Title == "" || args.Instructions == "" || args.Cron == "" {
+			return `{"error":"title, instructions, and cron are required"}`, false
+		}
+		if args.Timezone == "" {
+			args.Timezone = input.Profile.Timezone
+		}
+		if args.Timezone == "" {
+			args.Timezone = "Africa/Johannesburg"
+		}
+		loc, locErr := time.LoadLocation(args.Timezone)
+		if locErr != nil {
+			return `{"error":"invalid timezone"}`, false
+		}
+		next, nextErr := schedule.Next(args.Cron, time.Now(), loc)
+		if nextErr != nil {
+			return fmt.Sprintf(`{"error":%q}`, nextErr.Error()), false
+		}
+		routine := tenant.Routine{
+			ID:           id.New("routine"),
+			Title:        args.Title,
+			Instructions: args.Instructions,
+			Schedule:     strings.TrimSpace(args.Schedule),
+			Cron:         args.Cron,
+			Timezone:     args.Timezone,
+			Status:       "active",
+			NextRunAt:    next.Format(time.RFC3339Nano),
+		}
+		if err := tenant.InsertRoutine(ctx, db, routine); err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		encoded, _ := json.Marshal(routine)
+		return string(encoded), false
+
+	case "list_routines":
+		routines, err := tenant.ListRoutines(ctx, db)
+		if err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		encoded, _ := json.Marshal(routines)
+		return string(encoded), false
 
 	case "save_memory":
 		var args struct {
@@ -516,8 +898,13 @@ func buildSystemPrompt(profile tenant.Onboarding, integrations []tenant.Integrat
 			"Always remember details about the user, customers, finances, and catalogs/services (including Google Sheet IDs) by calling save_memory, and use search_memory when you need older facts. "+
 			"Store and look up product/service prices in the user's Google Sheet via Composio tools (list_composio_tools + execute_composio_tool). "+
 			"Before designing a quotation or receipt, call load_skill('quotation') or load_skill('receipt'). Use web_search (Exa) for external lookups. "+
+			"For any email the user wants sent, call draft_email with to, subject, and body; never use execute_composio_tool to send email. The user reviews the draft card and the app sends it. "+
 			"If the user asks to connect an app or tool, call present_connection_card with its Composio toolkit slug (for Google use 'googlesuper'). "+
-			"Connected integrations: %s.",
+			"Connected integrations: %s. Owner contact: phone %s, calls %s, WhatsApp %s, quiet hours %s–%s %s. "+
+			"For urgent owner notifications, call request_owner_call with a short spoken message. For WhatsApp, always call draft_whatsapp with to and body; never use execute_composio_tool for WhatsApp. "+
+			"When you notice something that needs the owner's attention or a task someone has to handle, call create_inbox_item with a clear title, details, action, and urgency; use the inbox for anything that should not be lost. "+
+			"When the owner asks for something repeated, call create_routine with title, instructions, and a 5-field cron expression (minute hour day month weekday) in their timezone; use list_routines first to avoid duplicates. "+
+			"Close inbox items with complete_inbox_item after they are actually handled.",
 		profile.FirstName,
 		profile.Surname,
 		profile.BusinessName,
@@ -526,6 +913,12 @@ func buildSystemPrompt(profile tenant.Onboarding, integrations []tenant.Integrat
 		profile.Currencies,
 		logoStatus,
 		formatIntegrations(integrations),
+		displayPhone(profile.Phone),
+		contactState(profile.PhoneVerifiedAt != "" && profile.CallConsentAt != "" && profile.CallEnabled, "on", "off"),
+		contactState(profile.WhatsAppOptedInAt != "", "connected", "not connected"),
+		quietStart(profile.QuietHoursStart),
+		quietEnd(profile.QuietHoursEnd),
+		defaultTimezone(profile.Timezone),
 	)
 	if strings.TrimSpace(threadSummary) != "" {
 		prompt += "\n\nEarlier conversation summary:\n" + strings.TrimSpace(threadSummary)
@@ -597,6 +990,130 @@ func toolDefinitions() []map[string]any {
 					},
 					"required": []string{"tool_slug"},
 				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "draft_email",
+				"description": "Prepare an email for the user to review, edit, and send. Use this for every email the user wants sent. The user sends it from the draft card; you must never send email yourself.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"to":      map[string]any{"type": "string", "description": "Recipient email address."},
+						"subject": map[string]any{"type": "string", "description": "Email subject."},
+						"body":    map[string]any{"type": "string", "description": "Plain-text email body."},
+						"cc":      map[string]any{"type": "string", "description": "Optional CC addresses, comma separated."},
+						"bcc":     map[string]any{"type": "string", "description": "Optional BCC addresses, comma separated."},
+					},
+					"required": []string{"to", "subject", "body"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "draft_whatsapp",
+				"description": "Prepare a WhatsApp message for the user to review and send. Use for every WhatsApp message. The user sends it from the draft card; you must never send WhatsApp messages yourself.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"to":            map[string]any{"type": "string", "description": "Recipient number in E.164 format. Leave empty to message the owner."},
+						"body":          map[string]any{"type": "string", "description": "Plain-text WhatsApp message."},
+						"thread_id":     map[string]any{"type": "string", "description": "Optional existing WhatsApp thread ID for replies."},
+						"template_name": map[string]any{"type": "string", "description": "Optional approved template name when the 24-hour window is closed."},
+					},
+					"required": []string{"body"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "request_owner_call",
+				"description": "Ask Argus to place an urgent voice call to the owner. Use only for genuinely urgent matters; the app enforces consent, quiet hours, and rate limits.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"reason":  map[string]any{"type": "string", "description": "Short reason for the call."},
+						"urgency": map[string]any{"type": "string", "enum": []string{"normal", "urgent", "critical"}},
+						"message": map[string]any{"type": "string", "description": "What Argus should say when the owner answers."},
+					},
+					"required": []string{"reason", "message"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "create_inbox_item",
+				"description": "Create an inbox task when something needs the owner's attention or follow-up. Use this for issues, reminders, approvals, payments, or anything that should not be lost.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title":   map[string]any{"type": "string", "description": "Short task title."},
+						"body":    map[string]any{"type": "string", "description": "Details and context for the owner."},
+						"action":  map[string]any{"type": "string", "description": "Short action label, e.g. Fix, Pay, Check, Review."},
+						"urgency": map[string]any{"type": "string", "enum": []string{"normal", "urgent"}},
+						"source":  map[string]any{"type": "string", "description": "Where this came from, e.g. Gmail, WhatsApp, Routine."},
+						"due_at":  map[string]any{"type": "string", "description": "Optional due date in ISO 8601."},
+					},
+					"required": []string{"title", "body"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "list_inbox",
+				"description": "List inbox tasks, optionally filtered by open, done, or all.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"status": map[string]any{"type": "string", "enum": []string{"open", "done", "all"}},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "complete_inbox_item",
+				"description": "Mark an inbox task done or dismissed after it has been handled.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"id":     map[string]any{"type": "string"},
+						"status": map[string]any{"type": "string", "enum": []string{"done", "dismissed"}},
+					},
+					"required": []string{"id"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "create_routine",
+				"description": "Create a scheduled routine for something the owner wants repeated. Provide a 5-field cron expression and clear instructions for what to do each run.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title":        map[string]any{"type": "string", "description": "Short routine title."},
+						"instructions": map[string]any{"type": "string", "description": "Exactly what to do each time the routine runs."},
+						"cron":         map[string]any{"type": "string", "description": "5-field cron: minute hour day month weekday, e.g. '0 9 * * 1' for Mondays at 09:00."},
+						"schedule":     map[string]any{"type": "string", "description": "Human-readable schedule, e.g. Every Monday at 09:00."},
+						"timezone":     map[string]any{"type": "string", "description": "IANA timezone; defaults to the owner's timezone."},
+					},
+					"required": []string{"title", "instructions", "cron"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "list_routines",
+				"description": "List the owner's scheduled routines so you can avoid duplicates or update them.",
+				"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
 			},
 		},
 		{
@@ -713,6 +1230,41 @@ func toolDefinitions() []map[string]any {
 	}
 }
 
+func displayPhone(phone string) string {
+	if strings.TrimSpace(phone) == "" {
+		return "not set"
+	}
+	return phone
+}
+
+func contactState(ok bool, yes, no string) string {
+	if ok {
+		return yes
+	}
+	return no
+}
+
+func quietStart(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "21:00"
+	}
+	return value
+}
+
+func quietEnd(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "08:00"
+	}
+	return value
+}
+
+func defaultTimezone(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "Africa/Johannesburg"
+	}
+	return value
+}
+
 func formatIntegrations(items []tenant.Integration) string {
 	if len(items) == 0 {
 		return "none"
@@ -722,6 +1274,18 @@ func formatIntegrations(items []tenant.Integration) string {
 		parts = append(parts, item.Provider+":"+item.Status)
 	}
 	return strings.Join(parts, ", ")
+}
+
+func acknowledgementText(raw string) string {
+	text := cleanPlainText(raw)
+	if text == "" {
+		return "Got it. I'll take care of that."
+	}
+	runes := []rune(text)
+	if len(runes) > 280 {
+		text = strings.TrimSpace(string(runes[:280])) + "..."
+	}
+	return text
 }
 
 func cleanPlainText(text string) string {

@@ -16,16 +16,20 @@ import (
 	"argus-harness/apps/api/internal/composio"
 	"argus-harness/apps/api/internal/computer"
 	"argus-harness/apps/api/internal/config"
+	"argus-harness/apps/api/internal/contact"
 	"argus-harness/apps/api/internal/documents"
 	"argus-harness/apps/api/internal/geo"
 	"argus-harness/apps/api/internal/httpapi"
 	"argus-harness/apps/api/internal/memory"
 	"argus-harness/apps/api/internal/onboarding"
+	"argus-harness/apps/api/internal/scheduler"
 	"argus-harness/apps/api/internal/search"
 	"argus-harness/apps/api/internal/storage"
 	"argus-harness/apps/api/internal/store"
 	"argus-harness/apps/api/internal/tenant"
 	"argus-harness/apps/api/internal/triggers"
+	"argus-harness/apps/api/internal/twilio"
+	"argus-harness/apps/api/internal/twiliohook"
 
 	"github.com/clerk/clerk-sdk-go/v2"
 )
@@ -55,19 +59,24 @@ func main() {
 	authService := auth.NewService(cfg, control, tenants, geoResolver, signer)
 	onboardingService := onboarding.NewService(control, tenants, signer)
 	composioClient := composio.NewClient(cfg.ComposioBaseURL, cfg.ComposioAPIKey, cfg.ComposioGoogleAuthID)
+	twilioClient := twilio.New(cfg)
+	contactService := contact.New(control, tenants, twilioClient, cfg)
 	memoryService := memory.NewService(cfg.PineconeAPIKey, cfg.PineconeIndexHost, cfg.PineconeAPIVersion, cfg.PineconeTextField)
 	r2Storage := storage.NewR2(cfg.R2AccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2Bucket, cfg.R2PublicBaseURL)
 	exaSearch := search.NewExa(cfg.ExaAPIKey)
 	docService := documents.NewService(r2Storage)
-	agentRunner := agent.NewRunner(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel, composioClient, memoryService, exaSearch, docService)
+	agentRunner := agent.NewRunner(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel, composioClient, memoryService, exaSearch, docService, contactService)
 	agentComputer := computer.New(control, tenants, composioClient, memoryService, agentRunner)
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
 	defer stopWorkers()
 	agentComputer.Start(workerCtx)
+	routineScheduler := scheduler.New(control, tenants, agentComputer)
+	routineScheduler.Start(workerCtx)
 
 	triggersService := triggers.NewService(control, composioClient, agentComputer, cfg.ComposioWebhookSecret, cfg.ComposioWebhookURL)
-	chatService := chat.NewService(control, tenants, composioClient, memoryService, r2Storage, agentRunner, agentComputer, triggersService)
-	server := httpapi.New(cfg, control, tenants, authService, onboardingService, chatService, triggersService, geoResolver)
+	twilioHookService := twiliohook.New(control, tenants, agentComputer, cfg)
+	chatService := chat.NewService(control, tenants, composioClient, memoryService, r2Storage, agentRunner, agentComputer, contactService, triggersService)
+	server := httpapi.New(cfg, control, tenants, authService, onboardingService, chatService, contactService, triggersService, twilioHookService, geoResolver)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,

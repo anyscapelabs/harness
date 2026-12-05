@@ -59,6 +59,7 @@ export function useSendChatMessage() {
         queryClient.setQueryData<ChatStateResponse>(["chat", "state"], {
           ...previous,
           job_active: true,
+          activity: "Reading your message",
           messages: [...previous.messages, optimisticMessage],
         });
       }
@@ -149,6 +150,72 @@ export function useResolveApproval() {
           method: "POST",
           token,
           body: JSON.stringify({ decision: input.decision }),
+        },
+      );
+    },
+    onSuccess: (data) => {
+      queryClient.setQueryData(["chat", "state"], data);
+    },
+  });
+}
+
+export function useSendDraft() {
+  const { getToken } = useAuth({ treatPendingAsSignedOut: false });
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (input: {
+      draftId: string;
+      to: string;
+      subject: string;
+      body: string;
+      cc?: string;
+      bcc?: string;
+    }) => {
+      const token = await getToken();
+      return apiRequest<ChatStateResponse>(
+        `/v1/chat/drafts/${input.draftId}/send`,
+        {
+          method: "POST",
+          token,
+          body: JSON.stringify({
+            to: input.to,
+            subject: input.subject,
+            body: input.body,
+            cc: input.cc ?? "",
+            bcc: input.bcc ?? "",
+          }),
+        },
+      );
+    },
+    onSuccess: (data) => {
+      queryClient.setQueryData(["chat", "state"], data);
+    },
+  });
+}
+
+export function useSendWhatsAppDraft() {
+  const { getToken } = useAuth({ treatPendingAsSignedOut: false });
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (input: {
+      draftId: string;
+      to: string;
+      body: string;
+      threadId?: string;
+    }) => {
+      const token = await getToken();
+      return apiRequest<ChatStateResponse>(
+        `/v1/chat/whatsapp-drafts/${input.draftId}/send`,
+        {
+          method: "POST",
+          token,
+          body: JSON.stringify({
+            to: input.to,
+            body: input.body,
+            thread_id: input.threadId ?? "",
+          }),
         },
       );
     },
