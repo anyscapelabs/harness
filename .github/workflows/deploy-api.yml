@@ -54,7 +54,8 @@ jobs:
           cp "$GITHUB_WORKSPACE/argus-api" /tmp/argus-package/api
           cp apps/api/deploy/argus-api.service /tmp/argus-package/argus-api.service
           cp apps/api/deploy/nginx-api.conf /tmp/argus-package/nginx-api.conf
-          printf '%s\n' "$API_ENV_FILE" > /tmp/argus-package/api.env
+          printf '%s\n' "$API_ENV_FILE" | grep -v '^ENVIRONMENT=' > /tmp/argus-package/api.env
+          printf '\nENVIRONMENT=production\n' >> /tmp/argus-package/api.env
           chmod 600 /tmp/argus-package/api.env
           tar -czf /tmp/argus-api.tgz -C /tmp/argus-package .
           aws s3 cp /tmp/argus-api.tgz "s3://$DEPLOY_BUCKET/argus-api/${{ github.sha }}.tgz" --region "$AWS_REGION" --only-show-errors
@@ -140,7 +141,6 @@ jobs:
           echo "api_public_ip=$PUBLIC_IP" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upsert API DNS
-        continue-on-error: true
         if: env.CLOUDFLARE_API_TOKEN != ''
         run: |
           PUBLIC_IP=$(aws ec2 describe-instances \

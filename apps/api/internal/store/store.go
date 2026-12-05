@@ -130,11 +130,22 @@ func (s *Store) migrate() error {
 			status TEXT NOT NULL DEFAULT 'queued',
 			attempts INTEGER NOT NULL DEFAULT 0,
 			error TEXT NOT NULL DEFAULT '',
+			retry_at TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_agent_jobs_status ON agent_jobs(status, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_agent_jobs_tenant ON agent_jobs(tenant_id, status)`,
+		`CREATE TABLE IF NOT EXISTS watchers (
+			user_id TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			trigger_slug TEXT NOT NULL,
+			trigger_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			error TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (user_id, provider, trigger_slug)
+		)`,
 		`CREATE TABLE IF NOT EXISTS webhook_events (
 			id TEXT PRIMARY KEY,
 			source TEXT NOT NULL,
@@ -162,6 +173,7 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	_, _ = s.db.Exec(`ALTER TABLE agent_jobs ADD COLUMN retry_at TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -319,6 +331,7 @@ type AgentJob struct {
 	Status      string
 	Attempts    int
 	Error       string
+	RetryAt     string
 	CreatedAt   string
 	UpdatedAt   string
 }
@@ -332,54 +345,71 @@ func (s *Store) EnqueueJob(ctx context.Context, job AgentJob) error {
 	}
 	_, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO agent_jobs (id, tenant_id, clerk_user_id, user_id, source, payload, status, attempts, error, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		job.ID, job.TenantID, job.ClerkUserID, job.UserID, job.Source, job.Payload, job.Status, job.Attempts, job.Error, job.CreatedAt, job.UpdatedAt,
+		`INSERT INTO agent_jobs (id, tenant_id, clerk_user_id, user_id, source, payload, status, attempts, error, retry_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.ID, job.TenantID, job.ClerkUserID, job.UserID, job.Source, job.Payload, job.Status, job.Attempts, job.Error, job.RetryAt, job.CreatedAt, job.UpdatedAt,
 	)
 	return err
 }
 
 func (s *Store) ClaimNextJob(ctx context.Context) (AgentJob, bool, error) {
-	row := s.db.QueryRowContext(
-		ctx,
-		`SELECT id, tenant_id, clerk_user_id, user_id, source, payload, status, attempts, error, created_at, updated_at
-		 FROM agent_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1`,
-	)
+	now := time.Now().UTC()
+	stamp := now.Format(time.RFC3339Nano)
+	staleBefore := now.Add(-10 * time.Minute).Format(time.RFC3339Nano)
+	_, _ = s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'queued', updated_at = ? WHERE status = 'running' AND updated_at < ? AND attempts < 3`, stamp, staleBefore)
+	_, _ = s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'failed', error = CASE WHEN error = '' THEN 'worker stopped before completion' ELSE error END, updated_at = ? WHERE status = 'running' AND updated_at < ? AND attempts >= 3`, stamp, staleBefore)
+
+	row := s.db.QueryRowContext(ctx, `
+		UPDATE agent_jobs SET status = 'running', attempts = attempts + 1, updated_at = ?
+		WHERE id = (
+			SELECT queued.id FROM agent_jobs queued
+			WHERE queued.status = 'queued'
+			  AND queued.attempts < 3
+			  AND (queued.retry_at = '' OR queued.retry_at <= ?)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM agent_jobs running
+			      WHERE running.tenant_id = queued.tenant_id AND running.status = 'running'
+			  )
+			ORDER BY queued.created_at ASC LIMIT 1
+		)
+		RETURNING id, tenant_id, clerk_user_id, user_id, source, payload, status, attempts, error, retry_at, created_at, updated_at`, stamp, stamp)
 	var job AgentJob
-	err := row.Scan(&job.ID, &job.TenantID, &job.ClerkUserID, &job.UserID, &job.Source, &job.Payload, &job.Status, &job.Attempts, &job.Error, &job.CreatedAt, &job.UpdatedAt)
+	err := row.Scan(&job.ID, &job.TenantID, &job.ClerkUserID, &job.UserID, &job.Source, &job.Payload, &job.Status, &job.Attempts, &job.Error, &job.RetryAt, &job.CreatedAt, &job.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AgentJob{}, false, nil
 	}
 	if err != nil {
 		return AgentJob{}, false, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(
-		ctx,
-		`UPDATE agent_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'queued'`,
-		now, job.ID,
-	)
-	if err != nil {
-		return AgentJob{}, false, err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return AgentJob{}, false, nil
-	}
-	job.Status = "running"
-	job.Attempts++
 	return job, true, nil
+}
+
+func (s *Store) TouchJob(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_jobs SET updated_at = ? WHERE id = ? AND status = 'running'`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
 }
 
 func (s *Store) CompleteJob(ctx context.Context, id string) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'done', updated_at = ? WHERE id = ?`, now, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'done', retry_at = '', updated_at = ? WHERE id = ?`, now, id)
 	return err
 }
 
 func (s *Store) FailJob(ctx context.Context, id, errMsg string) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ?`, errMsg, now, id)
+	var attempts int
+	_ = s.db.QueryRowContext(ctx, `SELECT attempts FROM agent_jobs WHERE id = ?`, id).Scan(&attempts)
+	now := time.Now().UTC()
+	stamp := now.Format(time.RFC3339Nano)
+	if attempts < 3 {
+		backoff := time.Duration(attempts*attempts) * time.Second
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+		retryAt := now.Add(backoff).Format(time.RFC3339Nano)
+		_, err := s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'queued', error = ?, retry_at = ?, updated_at = ? WHERE id = ?`, errMsg, retryAt, stamp, id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_jobs SET status = 'failed', error = ?, retry_at = '', updated_at = ? WHERE id = ?`, errMsg, stamp, id)
 	return err
 }
 
@@ -391,6 +421,74 @@ func (s *Store) HasActiveJob(ctx context.Context, tenantID string) (bool, error)
 		tenantID,
 	).Scan(&count)
 	return count > 0, err
+}
+
+func (s *Store) EnqueueWebhookJob(ctx context.Context, eventID, source string, job AgentJob) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO webhook_events (id, source, created_at) VALUES (?, ?, ?)`, eventID, source, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+	if job.Payload == "" {
+		job.Payload = "{}"
+	}
+	if job.Status == "" {
+		job.Status = "queued"
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_jobs (id, tenant_id, clerk_user_id, user_id, source, payload, status, attempts, error, retry_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.TenantID, job.ClerkUserID, job.UserID, job.Source, job.Payload, job.Status, job.Attempts, job.Error, job.RetryAt, job.CreatedAt, job.UpdatedAt); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type Watcher struct {
+	UserID      string `json:"user_id"`
+	Provider    string `json:"provider"`
+	TriggerSlug string `json:"trigger_slug"`
+	TriggerID   string `json:"trigger_id"`
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+func (s *Store) UpsertWatcher(ctx context.Context, watcher Watcher) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO watchers (user_id, provider, trigger_slug, trigger_id, status, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, provider, trigger_slug) DO UPDATE SET trigger_id=excluded.trigger_id, status=excluded.status, error=excluded.error, updated_at=excluded.updated_at`, watcher.UserID, watcher.Provider, watcher.TriggerSlug, watcher.TriggerID, watcher.Status, watcher.Error, watcher.UpdatedAt)
+	return err
+}
+
+func (s *Store) ListWatchers(ctx context.Context, userID, provider string) ([]Watcher, error) {
+	query := `SELECT user_id, provider, trigger_slug, trigger_id, status, error, updated_at FROM watchers WHERE user_id = ?`
+	args := []any{userID}
+	if provider != "" {
+		query += ` AND provider = ?`
+		args = append(args, provider)
+	}
+	query += ` ORDER BY provider, trigger_slug`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Watcher{}
+	for rows.Next() {
+		var watcher Watcher
+		if err := rows.Scan(&watcher.UserID, &watcher.Provider, &watcher.TriggerSlug, &watcher.TriggerID, &watcher.Status, &watcher.Error, &watcher.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, watcher)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) RecordWebhookEvent(ctx context.Context, id, source string) (bool, error) {

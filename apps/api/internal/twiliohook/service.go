@@ -74,16 +74,6 @@ func (s *Service) HandleWhatsApp(w http.ResponseWriter, r *http.Request) error {
 		return tenant.UpdateWhatsAppMessageStatus(r.Context(), db, sid, messageStatus, r.PostForm.Get("ErrorCode"))
 	}
 
-	if sid != "" {
-		inserted, err := s.store.RecordWebhookEvent(r.Context(), sid, "twilio-whatsapp")
-		if err != nil {
-			return err
-		}
-		if !inserted {
-			return nil
-		}
-	}
-
 	profileName := strings.TrimSpace(r.PostForm.Get("ProfileName"))
 	if from == "" {
 		return errors.New("missing sender")
@@ -157,17 +147,19 @@ func (s *Service) HandleWhatsApp(w http.ResponseWriter, r *http.Request) error {
 		},
 	})
 	jobNow := time.Now().UTC().Format(time.RFC3339Nano)
-	if err := s.store.EnqueueJob(r.Context(), store.AgentJob{
-		ID:          id.New("job"),
-		TenantID:    user.TenantID,
-		ClerkUserID: user.ClerkUserID,
-		UserID:      user.ID,
-		Source:      "webhook",
-		Payload:     string(jobPayload),
-		Status:      "queued",
-		CreatedAt:   jobNow,
-		UpdatedAt:   jobNow,
-	}); err != nil {
+	job := store.AgentJob{
+		ID: id.New("job"), TenantID: user.TenantID, ClerkUserID: user.ClerkUserID,
+		UserID: user.ID, Source: "webhook", Payload: string(jobPayload), Status: "queued", CreatedAt: jobNow, UpdatedAt: jobNow,
+	}
+	if sid != "" {
+		inserted, err := s.store.EnqueueWebhookJob(r.Context(), sid, "twilio-whatsapp", job)
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			return nil
+		}
+	} else if err := s.store.EnqueueJob(r.Context(), job); err != nil {
 		return err
 	}
 	s.computer.Wake()

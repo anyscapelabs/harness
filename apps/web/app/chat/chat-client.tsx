@@ -11,7 +11,6 @@ import {
   useSendChatMessage,
   useUploadLogo,
 } from "@/hooks/use-chat";
-import { IosSpinner } from "@/components/ios-spinner";
 import { useToast } from "@/components/toast";
 import { ApprovalCard, type ApprovalData } from "./approval-card";
 import { CallCard, type CallData } from "./call-card";
@@ -310,14 +309,6 @@ export default function ChatClient() {
 
   const thinkingActivity = chatState.data?.activity;
 
-  if (!chatState.data && !chatState.isError) {
-    return (
-      <main className="flex min-h-0 flex-1 items-center justify-center">
-        <IosSpinner size={22} className="text-subtle" />
-      </main>
-    );
-  }
-
   return (
     <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
@@ -342,6 +333,13 @@ export default function ChatClient() {
             </div>
           </div>
           <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3 px-4 pt-2 pb-8">
+            {!chatState.data && !chatState.isError && (
+              <div aria-hidden="true" className="flex flex-col gap-3">
+                <div className="h-16 w-3/4 animate-pulse rounded-2xl bg-tertiary" />
+                <div className="h-10 w-1/2 animate-pulse rounded-2xl bg-tertiary" />
+                <div className="h-16 w-2/3 animate-pulse rounded-2xl bg-tertiary" />
+              </div>
+            )}
             {visibleMessages.map((message) => {
               const shouldAnimate =
                 initialLoadedIds === null || !initialLoadedIds.has(message.id);

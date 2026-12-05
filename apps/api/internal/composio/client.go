@@ -142,6 +142,91 @@ func (c *Client) Toolkit(ctx context.Context, slug string) (Toolkit, error) {
 	return out, nil
 }
 
+func (c *Client) ListToolkits(ctx context.Context) ([]Toolkit, error) {
+	if c.apiKey == "" {
+		return nil, errors.New("composio api key is not configured")
+	}
+
+	type rawToolkit struct {
+		Slug string `json:"slug"`
+		Name string `json:"name"`
+		Logo string `json:"logo"`
+		Meta struct {
+			Logo string `json:"logo"`
+		} `json:"meta"`
+	}
+
+	var out []Toolkit
+	for page := 1; page <= 50; page++ {
+		reqURL := fmt.Sprintf("%s/toolkits?limit=100&page=%d", c.baseURL, page)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", c.apiKey)
+
+		res, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+		res.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode >= 300 {
+			return nil, fmt.Errorf("composio toolkits list failed: %s %s", res.Status, string(body))
+		}
+
+		var parsed struct {
+			Items   []rawToolkit `json:"items"`
+			Total   int          `json:"total"`
+			HasNext bool         `json:"has_next"`
+		}
+		items := []rawToolkit(nil)
+		if err := json.Unmarshal(body, &parsed); err == nil && parsed.Items != nil {
+			items = parsed.Items
+		} else {
+			var arr []rawToolkit
+			if err := json.Unmarshal(body, &arr); err != nil {
+				return nil, err
+			}
+			items = arr
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, item := range items {
+			slug := strings.ToLower(strings.TrimSpace(item.Slug))
+			if slug == "" {
+				continue
+			}
+			name := strings.TrimSpace(item.Name)
+			if name == "" {
+				name = slug
+			}
+			logo := strings.TrimSpace(item.Logo)
+			if logo == "" {
+				logo = strings.TrimSpace(item.Meta.Logo)
+			}
+			if logo == "" {
+				logo = LogoURL(slug)
+			}
+			out = append(out, Toolkit{Slug: slug, Name: name, Logo: logo})
+		}
+		if parsed.Total > 0 && len(out) >= parsed.Total {
+			break
+		}
+		if parsed.Items != nil && !parsed.HasNext {
+			break
+		}
+		if parsed.Items == nil {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) ResolveAuthConfigID(ctx context.Context, slug string) (string, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	if slug == "googlesuper" && c.googleAuthID != "" {

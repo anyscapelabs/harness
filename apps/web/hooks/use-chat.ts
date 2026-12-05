@@ -59,7 +59,6 @@ export function useSendChatMessage() {
         queryClient.setQueryData<ChatStateResponse>(["chat", "state"], {
           ...previous,
           job_active: true,
-          activity: "Reading your message",
           messages: [...previous.messages, optimisticMessage],
         });
       }

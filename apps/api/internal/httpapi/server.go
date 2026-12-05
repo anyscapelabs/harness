@@ -97,6 +97,8 @@ func (s *Server) Router() http.Handler {
 		r.Post("/v1/chat/approvals/{id}/resolve", s.chatResolveApproval)
 		r.Post("/v1/chat/drafts/{id}/send", s.chatSendDraft)
 		r.Post("/v1/chat/whatsapp-drafts/{id}/send", s.chatSendWhatsAppDraft)
+		r.Get("/v1/toolkits", s.toolkitsList)
+		r.Get("/v1/triggers/watchers", s.listWatchers)
 		r.Post("/v1/integrations/connect", s.integrationConnect)
 		r.Post("/v1/integrations/confirm", s.integrationConfirm)
 		r.Post("/v1/integrations/activate", s.integrationActivate)
@@ -703,6 +705,21 @@ func (s *Server) chatSend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+func (s *Server) toolkitsList(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	toolkits, err := s.chat.ListToolkits(r.Context())
+	if err != nil {
+		log.Printf("toolkits list: %v", err)
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"toolkits": toolkits})
+}
+
 func (s *Server) integrationConnect(w http.ResponseWriter, r *http.Request) {
 	claims, ok := clerk.SessionClaimsFromContext(r.Context())
 	if !ok || claims == nil {
@@ -873,6 +890,25 @@ func (s *Server) permissionsUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"permissions": items})
 }
 
+func (s *Server) listWatchers(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	user, err := s.store.UserByClerkID(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	watchers, err := s.triggers.ListWatchers(r.Context(), user.ID, r.URL.Query().Get("provider"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load watchers")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"watchers": watchers})
+}
+
 func (s *Server) composioWebhook(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
@@ -884,7 +920,7 @@ func (s *Server) composioWebhook(w http.ResponseWriter, r *http.Request) {
 	if sig == "" {
 		sig = r.Header.Get("X-Composio-Signature")
 	}
-	if err := s.triggers.HandleComposioWebhook(r.Context(), sig, raw); err != nil {
+	if err := s.triggers.HandleComposioWebhook(r.Context(), sig, raw, strings.TrimSpace(r.Header.Get("webhook-id")), strings.TrimSpace(r.Header.Get("webhook-timestamp"))); err != nil {
 		log.Printf("composio webhook: %v", err)
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return

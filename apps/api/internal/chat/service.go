@@ -132,6 +132,10 @@ func (s *Service) State(ctx context.Context, clerkUserID string) (StateResult, e
 	}, nil
 }
 
+func (s *Service) ListToolkits(ctx context.Context) ([]composio.Toolkit, error) {
+	return s.composio.ListToolkits(ctx)
+}
+
 func (s *Service) ConnectIntegration(ctx context.Context, clerkUserID, provider, redirectURL string) (ConnectResult, error) {
 	provider = normalizeProvider(provider)
 	if provider == "" {

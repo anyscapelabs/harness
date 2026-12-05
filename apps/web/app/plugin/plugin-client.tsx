@@ -14,13 +14,15 @@ import {
   useConfirmIntegration,
   useConnectIntegration,
 } from "@/hooks/use-chat";
+import { useToolkits } from "@/hooks/use-toolkits";
 
 type Plugin = {
   slug: string;
   name: string;
+  logo?: string;
 };
 
-const plugins: Plugin[] = [
+const fallbackPlugins: Plugin[] = [
   { slug: "googlesuper", name: "Google" },
   { slug: "slack", name: "Slack" },
   { slug: "notion", name: "Notion" },
@@ -28,15 +30,23 @@ const plugins: Plugin[] = [
   { slug: "shopify", name: "Shopify" },
 ];
 
-function PluginLogo({ slug, name }: { slug: string; name: string }) {
+function PluginLogo({
+  slug,
+  name,
+  logo,
+}: {
+  slug: string;
+  name: string;
+  logo?: string;
+}) {
   const [failed, setFailed] = useState(false);
 
   return (
-    <span className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border border-[var(--bg-quaternary)] bg-tertiary text-primary">
+    <span className="flex shrink-0 items-center justify-center text-primary">
       {!failed ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img
-          src={`https://logos.composio.dev/api/${slug}`}
+          src={logo || `https://logos.composio.dev/api/${slug}`}
           alt={name}
           onError={() => setFailed(true)}
           className="h-6 w-6 object-contain"
@@ -81,6 +91,17 @@ export default function PluginClient() {
       });
   }, [connectedProvider, confirmIntegration, activateIntegration]);
 
+  const toolkitsQuery = useToolkits();
+  const plugins: Plugin[] = toolkitsQuery.data?.toolkits?.length
+    ? toolkitsQuery.data.toolkits.map((toolkit) => ({
+        slug: toolkit.slug,
+        name: toolkit.name,
+        logo: toolkit.logo,
+      }))
+    : toolkitsQuery.isError
+      ? []
+      : fallbackPlugins;
+
   const integrations = chatState.data?.integrations ?? [];
 
   const statusFor = (slug: string) =>
@@ -93,7 +114,7 @@ export default function PluginClient() {
   const handleConnect = async (provider: string) => {
     setConnectError(null);
     try {
-      const redirectUrl = `${window.location.origin}/chat/plugin?connected=${provider}`;
+      const redirectUrl = `${window.location.origin}/plugin?connected=${provider}`;
       const result = await connectIntegration.mutateAsync({
         provider,
         redirectUrl,
@@ -110,6 +131,7 @@ export default function PluginClient() {
 
   return (
     <main
+      ref={scrollRef}
       tabIndex={0}
       className="flex min-h-0 flex-1 flex-col overflow-y-auto outline-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
@@ -123,10 +145,7 @@ export default function PluginClient() {
           </div>
         </div>
 
-        <div
-          ref={scrollRef}
-          className="mx-auto w-full max-w-xl flex-1 overflow-y-auto px-4 pb-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
+        <div className="mx-auto w-full max-w-xl flex-1 px-4 pb-6">
           <div className="rounded-2xl bg-secondary p-5">
             {plugins.map((plugin, index) => {
               const status = statusFor(plugin.slug);
@@ -139,15 +158,19 @@ export default function PluginClient() {
                   {index > 0 && (
                     <div className="my-3 border-t border-[var(--bg-quaternary)]" />
                   )}
-                  <div className="flex items-center justify-between px-3 py-2">
+                  <div className="flex items-center justify-between px-2 py-1">
                     <div className="flex min-w-0 items-center gap-3">
-                      <PluginLogo slug={plugin.slug} name={plugin.name} />
+                      <PluginLogo
+                        slug={plugin.slug}
+                        name={plugin.name}
+                        logo={plugin.logo}
+                      />
                       <span className="truncate text-sm font-medium text-primary">
                         {plugin.name}
                       </span>
                     </div>
                     {connected ? (
-                      <span className="flex shrink-0 items-center gap-1 text-sm font-medium text-accent-green">
+                      <span className="flex shrink-0 items-center gap-1 rounded-full bg-accent-green/15 px-4 py-1.5 text-sm font-medium text-accent-green">
                         <IoCheckmarkOutline size={18} />
                         Connected
                       </span>
@@ -167,6 +190,11 @@ export default function PluginClient() {
             })}
           </div>
 
+          {toolkitsQuery.isError && (
+            <p role="alert" className="mt-4 text-xs text-accent-danger">
+              Unable to load plugins.
+            </p>
+          )}
           {connectError && (
             <p role="alert" className="mt-4 text-xs text-accent-danger">
               {connectError}

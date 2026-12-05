@@ -16,7 +16,7 @@ export function Sidebar() {
   const pathname = usePathname();
 
   const isChat = pathname === "/chat";
-  const isPlugin = pathname.startsWith("/chat/plugin");
+  const isPlugin = pathname.startsWith("/plugin");
   const isInbox = pathname.startsWith("/inbox");
   const isRoutines = pathname.startsWith("/routines");
 
@@ -47,7 +47,7 @@ export function Sidebar() {
           aria-label="Plugin"
           aria-current={isPlugin ? "page" : undefined}
           className={itemClass(isPlugin)}
-          onClick={() => router.push("/chat/plugin")}
+          onClick={() => router.push("/plugin")}
         >
           <IoAtOutline size={22} />
         </button>

@@ -80,6 +80,12 @@ export type ConnectIntegrationResponse = {
   auth_url?: string;
 };
 
+export type ToolkitItem = {
+  slug: string;
+  name: string;
+  logo: string;
+};
+
 export type ContactStatus = {
   phone: string;
   phone_verified: boolean;

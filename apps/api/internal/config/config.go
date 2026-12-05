@@ -12,6 +12,7 @@ import (
 )
 
 type Config struct {
+	Environment               string
 	Addr                      string
 	WebOrigins                []string
 	ClerkSecretKey            string
@@ -65,6 +66,7 @@ func Load() (Config, error) {
 	_ = godotenv.Load()
 
 	cfg := Config{
+		Environment:               env("ENVIRONMENT", env("APP_ENV", "development")),
 		Addr:                      env("ADDR", ":8080"),
 		WebOrigins:                split(env("WEB_ORIGINS", "http://localhost:3000")),
 		ClerkSecretKey:            os.Getenv("CLERK_SECRET_KEY"),
@@ -120,6 +122,13 @@ func Load() (Config, error) {
 
 	if cfg.OnboardingTokenSecret == "" {
 		return Config{}, errors.New("ONBOARDING_TOKEN_SECRET is required")
+	}
+
+	if strings.EqualFold(cfg.Environment, "production") && cfg.ComposioAPIKey != "" && strings.TrimSpace(cfg.ComposioWebhookSecret) == "" {
+		return Config{}, errors.New("COMPOSIO_WEBHOOK_SECRET is required in production")
+	}
+	if strings.EqualFold(cfg.Environment, "production") && strings.TrimSpace(cfg.TwilioAccountSID) != "" && strings.TrimSpace(cfg.TwilioAuthToken) == "" {
+		return Config{}, errors.New("TWILIO_AUTH_TOKEN is required in production when Twilio is configured")
 	}
 
 	if err := os.MkdirAll(cfg.TenantDataDir, 0o755); err != nil {

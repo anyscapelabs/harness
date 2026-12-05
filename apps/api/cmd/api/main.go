@@ -99,9 +99,12 @@ func main() {
 	<-stop
 	stopWorkers()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("shutdown: %v", err)
+	}
+	if err := agentComputer.Stop(ctx); err != nil {
+		log.Printf("agent shutdown: %v", err)
 	}
 }

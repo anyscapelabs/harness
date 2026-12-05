@@ -1,0 +1,50 @@
+name: Deploy Web
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-web
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: "203e7fe97b1edee9f64cb230ef445391"
+      WEB_ENV_FILE: ${{ secrets.WEB_ENV_FILE }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Configure production environment
+        run: |
+          if [ -z "$WEB_ENV_FILE" ]; then
+            echo "WEB_ENV_FILE secret is required"
+            exit 1
+          fi
+          printf '%s\n' "$WEB_ENV_FILE" > apps/web/.env.production
+
+      - name: Build
+        run: bun run --cwd apps/web build
+
+      - name: Deploy Cloudflare Pages
+        run: bunx wrangler@latest pages deploy apps/web/out --project-name=argus-harness --branch=main --commit-dirty=true
+
+      - name: Health check
+        run: curl -fsS https://harness.anyscapelabs.com/auth

@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,24 +38,43 @@ func NewService(control *store.Store, composioClient *composio.Client, comp *com
 }
 
 func (s *Service) EnsureWatchers(ctx context.Context, userID, provider, accountID string) {
-	if !s.composio.Configured() {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "gmail" {
+		provider = "googlesuper"
+	}
+	triggerSlug := "GMAIL_NEW_GMAIL_MESSAGE"
+	if provider != "googlesuper" {
 		return
 	}
-	if provider != "googlesuper" && provider != "gmail" {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if !s.composio.Configured() {
+		_ = s.store.UpsertWatcher(ctx, store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, Status: "not_watching", Error: "composio api key is not configured", UpdatedAt: now})
 		return
 	}
 	cfg := map[string]any{}
 	if s.webhookURL != "" {
 		cfg["webhook_url"] = s.webhookURL
 	}
-	_, _ = s.composio.EnableTrigger(ctx, "GMAIL_NEW_GMAIL_MESSAGE", accountID, userID, cfg)
+	triggerID, err := s.composio.EnableTrigger(ctx, triggerSlug, accountID, userID, cfg)
+	status := "watching"
+	errText := ""
+	if err != nil {
+		status = "not_watching"
+		errText = err.Error()
+	}
+	_ = s.store.UpsertWatcher(ctx, store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, TriggerID: triggerID, Status: status, Error: errText, UpdatedAt: now})
 }
 
-func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, rawBody []byte) error {
-	if s.webhookSecret != "" {
-		if !verifySignature(s.webhookSecret, signature, rawBody) {
-			return errors.New("invalid webhook signature")
-		}
+func (s *Service) ListWatchers(ctx context.Context, userID, provider string) ([]store.Watcher, error) {
+	return s.store.ListWatchers(ctx, userID, provider)
+}
+
+func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, rawBody []byte, headerEventID string, headerTimestamp ...string) error {
+	if s.webhookSecret == "" {
+		return errors.New("COMPOSIO_WEBHOOK_SECRET is required")
+	}
+	if !verifySignature(s.webhookSecret, signature, rawBody, headerEventID, headerTimestamp...) {
+		return errors.New("invalid webhook signature")
 	}
 
 	var envelope struct {
@@ -72,16 +93,7 @@ func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, r
 		return err
 	}
 
-	eventID := firstNonEmpty(envelope.DeliveryID, envelope.ID, envelope.Metadata.ID)
-	if eventID != "" {
-		inserted, err := s.store.RecordWebhookEvent(ctx, eventID, "composio")
-		if err != nil {
-			return err
-		}
-		if !inserted {
-			return nil
-		}
-	}
+	eventID := firstNonEmpty(headerEventID, envelope.DeliveryID, envelope.ID, envelope.Metadata.ID)
 
 	userID := strings.TrimSpace(envelope.Metadata.UserID)
 	if userID == "" {
@@ -115,17 +127,19 @@ func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, r
 	})
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if err := s.store.EnqueueJob(ctx, store.AgentJob{
-		ID:          id.New("job"),
-		TenantID:    user.TenantID,
-		ClerkUserID: user.ClerkUserID,
-		UserID:      user.ID,
-		Source:      "webhook",
-		Payload:     string(jobPayload),
-		Status:      "queued",
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}); err != nil {
+	job := store.AgentJob{
+		ID: id.New("job"), TenantID: user.TenantID, ClerkUserID: user.ClerkUserID,
+		UserID: user.ID, Source: "webhook", Payload: string(jobPayload), Status: "queued", CreatedAt: now, UpdatedAt: now,
+	}
+	if eventID != "" {
+		inserted, err := s.store.EnqueueWebhookJob(ctx, eventID, "composio", job)
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			return nil
+		}
+	} else if err := s.store.EnqueueJob(ctx, job); err != nil {
 		return err
 	}
 
@@ -148,15 +162,61 @@ func summarizeEvent(triggerSlug string, data map[string]any) string {
 	return "New event from " + triggerSlug
 }
 
-func verifySignature(secret, header string, body []byte) bool {
-	if header == "" {
-		return false
+func verifySignature(secret, header string, body []byte, suppliedEventID string, suppliedTimestamp ...string) bool {
+	var envelope struct {
+		ID         string `json:"id"`
+		DeliveryID string `json:"delivery_id"`
+		Timestamp  any    `json:"timestamp"`
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	cleaned := strings.TrimPrefix(strings.TrimSpace(header), "sha256=")
-	return hmac.Equal([]byte(strings.ToLower(cleaned)), []byte(strings.ToLower(expected)))
+	_ = json.Unmarshal(body, &envelope)
+	eventID := firstNonEmpty(suppliedEventID, envelope.ID, envelope.DeliveryID)
+	timestamp := strings.TrimSpace(fmt.Sprint(envelope.Timestamp))
+	if len(suppliedTimestamp) > 0 && strings.TrimSpace(suppliedTimestamp[0]) != "" {
+		timestamp = strings.TrimSpace(suppliedTimestamp[0])
+	}
+
+	// Standard Webhooks: id.timestamp.body, base64 signature, v1 version.
+	if eventID != "" && timestamp != "" && timestamp != "<nil>" {
+		seconds, err := strconv.ParseInt(timestamp, 10, 64)
+		if err != nil {
+			return false
+		}
+		age := time.Since(time.Unix(seconds, 0))
+		if age > 5*time.Minute || age < -5*time.Minute {
+			return false
+		}
+		signed := []byte(eventID + "." + timestamp + "." + string(body))
+		keys := [][]byte{[]byte(secret)}
+		if strings.HasPrefix(secret, "whsec_") {
+			if decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(secret, "whsec_")); err == nil {
+				keys = append(keys, decoded)
+			}
+		}
+		for _, key := range keys {
+			mac := hmac.New(sha256.New, key)
+			mac.Write(signed)
+			expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+			for _, field := range strings.Fields(header) {
+				version, signature, ok := strings.Cut(field, ",")
+				if ok && version == "v1" && hmac.Equal([]byte(signature), []byte(expected)) {
+					return true
+				}
+			}
+		}
+	}
+
+	// Legacy body-only HMAC-SHA256 (hex or base64) for existing installations.
+	for _, cleaned := range []string{strings.TrimPrefix(strings.TrimSpace(header), "sha256=")} {
+		legacyMac := hmac.New(sha256.New, []byte(secret))
+		legacyMac.Write(body)
+		sum := legacyMac.Sum(nil)
+		hexSig := hex.EncodeToString(sum)
+		base64Sig := base64.StdEncoding.EncodeToString(sum)
+		if hmac.Equal([]byte(cleaned), []byte(hexSig)) || hmac.Equal([]byte(cleaned), []byte(base64Sig)) {
+			return true
+		}
+	}
+	return false
 }
 
 func firstNonEmpty(values ...string) string {
