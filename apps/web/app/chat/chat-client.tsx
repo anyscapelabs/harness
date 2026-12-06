@@ -14,6 +14,7 @@ import {
 } from "@/hooks/use-chat";
 import { useToast } from "@/components/toast";
 import { ApprovalCard, type ApprovalData } from "./approval-card";
+import { AttachmentChip, MessageContent } from "./attachment-chip";
 import { CallCard, type CallData } from "./call-card";
 import { ChannelSourceCard } from "./channel-source-card";
 import { ChatInput } from "./chat-input";
@@ -222,6 +223,9 @@ export default function ChatClient() {
   const justSeeded = Boolean(chatState.data?.just_seeded);
   const [revealedCount, setRevealedCount] = useState(0);
   const [initialLoadedIds, setInitialLoadedIds] = useState<Set<string> | null>(null);
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    name: string;
+  } | null>(null);
 
   if (chatState.isSuccess && initialLoadedIds === null) {
     setInitialLoadedIds(
@@ -246,7 +250,7 @@ export default function ChatClient() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [visibleMessages.length, chatState.data?.job_active]);
+  }, [visibleMessages.length, chatState.data?.job_active, pendingAttachment]);
 
   const handleConnect = async (provider: string) => {
     try {
@@ -267,25 +271,38 @@ export default function ChatClient() {
   };
 
   const handleSend = async (text: string, file?: File | null) => {
+    if (!text && !file) {
+      return;
+    }
+    // Optimistic upload: the bubble with an uploading chip appears
+    // immediately; the persisted message then carries the file as a chip
+    // marker instead of a raw URL.
+    let content = text;
     try {
-      let content = text;
       if (file) {
+        setPendingAttachment({ name: file.name });
         if (file.type.startsWith("image/")) {
           const uploaded = await uploadLogo.mutateAsync(file);
+          const name = file.name.replace(/[[\]|]/g, "").trim() || "logo";
+          const marker = `[file: ${name} | ${uploaded.logo_url}]`;
           content = content
-            ? `${content}\n[Uploaded logo: ${uploaded.logo_url}]`
-            : `Uploaded my business logo: ${uploaded.logo_url}`;
+            ? `${content}\n${marker}`
+            : `Uploaded my business logo ${marker}`;
         } else {
           const uploaded = await uploadAsset.mutateAsync(file);
+          const name = (uploaded.name || file.name).replace(/[[\]|]/g, "").trim();
+          const marker = `[file: ${name} | ${uploaded.url}]`;
           content = content
-            ? `${content}\n[Uploaded file: ${uploaded.name} (${uploaded.url})]`
-            : `Uploaded file: ${uploaded.name} (${uploaded.url})`;
+            ? `${content}\n${marker}`
+            : `Uploaded a file ${marker}`;
         }
+        setPendingAttachment(null);
       }
       if (content) {
         await sendMessage.mutateAsync(content);
       }
     } catch (err) {
+      setPendingAttachment(null);
       showToast(
         err instanceof Error ? err.message : "Unable to send message",
       );
@@ -313,9 +330,7 @@ export default function ChatClient() {
     sendMessage.isPending ||
     confirmIntegration.isPending ||
     activateIntegration.isPending ||
-    resolveApproval.isPending ||
-    uploadLogo.isPending ||
-    uploadAsset.isPending;
+    resolveApproval.isPending;
 
   const thinkingActivity = chatState.data?.activity;
 
@@ -421,10 +436,15 @@ export default function ChatClient() {
                   time={formatTime(message.created_at)}
                   animate={shouldAnimate}
                 >
-                  {message.content}
+                  <MessageContent content={message.content} />
                 </MessageBubble>
               );
             })}
+            {pendingAttachment && (
+              <MessageBubble role="user" animate={false}>
+                <AttachmentChip name={pendingAttachment.name} uploading />
+              </MessageBubble>
+            )}
             {thinking && !chatState.isError && (
               <ThinkingIndicator activity={thinkingActivity} />
             )}

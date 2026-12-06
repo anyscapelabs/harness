@@ -214,19 +214,47 @@ func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, r
 	return nil
 }
 
+// summarizeEvent builds the user-visible summary for an inbound event. It
+// must always read like plain language for the owner: internal trigger slugs
+// and system words never leak into the summary.
 func summarizeEvent(triggerSlug string, data map[string]any) string {
+	label := humanEventLabel(triggerSlug)
 	subject, _ := data["subject"].(string)
+	subject = strings.TrimSpace(subject)
 	sender, _ := data["sender"].(string)
 	if sender == "" {
 		sender, _ = data["from"].(string)
 	}
-	if subject != "" && sender != "" {
-		return fmt.Sprintf("Email from %s: %s", sender, subject)
+	sender = strings.TrimSpace(sender)
+	switch {
+	case sender != "" && subject != "":
+		return fmt.Sprintf("%s from %s: %s", label, sender, subject)
+	case sender != "":
+		return fmt.Sprintf("%s from %s", label, sender)
+	case subject != "":
+		return fmt.Sprintf("%s: %s", label, subject)
+	default:
+		return label
 	}
-	if subject != "" {
-		return subject
+}
+
+// humanEventLabel maps a trigger slug to a short human phrase.
+func humanEventLabel(triggerSlug string) string {
+	slug := strings.ToLower(strings.TrimSpace(triggerSlug))
+	switch {
+	case strings.Contains(slug, "whatsapp"):
+		return "New WhatsApp message received"
+	case strings.Contains(slug, "slack"):
+		return "New Slack message received"
+	case strings.Contains(slug, "calendar") || strings.Contains(slug, "event_created"):
+		return "New calendar event received"
+	case strings.Contains(slug, "mail") || strings.Contains(slug, "email"):
+		return "New email received"
+	case strings.Contains(slug, "contact") || strings.Contains(slug, "lead"):
+		return "New contact received"
+	default:
+		return "New activity received"
 	}
-	return "New event from " + triggerSlug
 }
 
 func verifySignature(secret, header string, body []byte, suppliedEventID string, suppliedTimestamp ...string) bool {

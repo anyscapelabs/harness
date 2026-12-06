@@ -94,3 +94,65 @@ func TestCapToolResultNoInvalidUTF8InJSON(t *testing.T) {
 		t.Fatalf("output not valid JSON")
 	}
 }
+
+func TestEnsureTrailingUserMessage(t *testing.T) {
+	// History ending with an assistant message (typical routine run) must
+	// gain a user turn; this is what made scheduled routines fail with 400.
+	in := []chatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "hello"},
+	}
+	out := ensureTrailingUserMessage(in)
+	if out[len(out)-1].Role != "user" {
+		t.Fatalf("conversation still ends with %q", out[len(out)-1].Role)
+	}
+
+	// A trailing tool result is already valid; it must be untouched.
+	toolHistory := []chatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "tool", ToolCallID: "c1", Content: "{}"},
+	}
+	kept := ensureTrailingUserMessage(toolHistory)
+	if len(kept) != len(toolHistory) {
+		t.Fatalf("tool-ending history was modified")
+	}
+
+	// A trailing user message must be untouched.
+	userHistory := []chatMessage{{Role: "user", Content: "run the brief"}}
+	kept = ensureTrailingUserMessage(userHistory)
+	if len(kept) != 1 {
+		t.Fatalf("user-ending history was modified")
+	}
+}
+
+func TestStripTrailingAssistant(t *testing.T) {
+	messages := []chatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", Content: "one"},
+		{Role: "assistant", Content: "two"},
+	}
+	out := stripTrailingAssistant(messages)
+	if len(out) != 2 || out[len(out)-1].Role != "user" {
+		t.Fatalf("trailing assistants were not stripped: %v", out)
+	}
+}
+
+func TestIsMessageShapeError(t *testing.T) {
+	prefill := &llmRequestError{status: 400, body: `{"error":{"message":"This model does not support assistant message prefill. The conversation must end with a user message."}}`}
+	if !isMessageShapeError(prefill) {
+		t.Fatalf("prefill error not detected")
+	}
+	other := &llmRequestError{status: 400, body: `{"error":{"message":"max_tokens too large"}}`}
+	if isMessageShapeError(other) {
+		t.Fatalf("unrelated 400 treated as message shape error")
+	}
+	serverErr := &llmRequestError{status: 503, body: "unavailable"}
+	if !isRetryableLLMError(serverErr) {
+		t.Fatalf("503 should be retryable")
+	}
+	if isRetryableLLMError(&llmRequestError{status: 400, body: "bad"}) {
+		t.Fatalf("400 should not be retryable")
+	}
+}

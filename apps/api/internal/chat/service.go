@@ -326,7 +326,7 @@ func (s *Service) ActivateIntegration(ctx context.Context, clerkUserID, provider
 
 	suggestion := "Would you like me to take a look at your emails?"
 	if provider != "googlesuper" {
-		suggestion = fmt.Sprintf("Your %s tools are active now. Want me to check anything in there for you?", provider)
+		suggestion = fmt.Sprintf("Your %s connection is live. Want me to take a first look inside for you?", provider)
 	}
 	if s.agent.Configured() {
 		summary, history, memories := s.prepareContext(ctx, db, user.TenantID, provider+" connected")
