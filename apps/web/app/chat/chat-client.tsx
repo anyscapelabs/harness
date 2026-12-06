@@ -10,6 +10,7 @@ import {
   useResolveApproval,
   useSendChatMessage,
   useUploadLogo,
+  useUploadAsset,
 } from "@/hooks/use-chat";
 import { useToast } from "@/components/toast";
 import { ApprovalCard, type ApprovalData } from "./approval-card";
@@ -189,6 +190,7 @@ export default function ChatClient() {
   const activateIntegration = useActivateIntegration();
   const resolveApproval = useResolveApproval();
   const uploadLogo = useUploadLogo();
+  const uploadAsset = useUploadAsset();
   const { showToast } = useToast();
   const errorShownRef = useRef<string | null>(null);
   const confirmedRef = useRef(false);
@@ -264,14 +266,21 @@ export default function ChatClient() {
     }
   };
 
-  const handleSend = async (text: string, image?: File | null) => {
+  const handleSend = async (text: string, file?: File | null) => {
     try {
       let content = text;
-      if (image) {
-        const uploaded = await uploadLogo.mutateAsync(image);
-        content = content
-          ? `${content}\n[Uploaded logo: ${uploaded.logo_url}]`
-          : `Uploaded my business logo: ${uploaded.logo_url}`;
+      if (file) {
+        if (file.type.startsWith("image/")) {
+          const uploaded = await uploadLogo.mutateAsync(file);
+          content = content
+            ? `${content}\n[Uploaded logo: ${uploaded.logo_url}]`
+            : `Uploaded my business logo: ${uploaded.logo_url}`;
+        } else {
+          const uploaded = await uploadAsset.mutateAsync(file);
+          content = content
+            ? `${content}\n[Uploaded file: ${uploaded.name} (${uploaded.url})]`
+            : `Uploaded file: ${uploaded.name} (${uploaded.url})`;
+        }
       }
       if (content) {
         await sendMessage.mutateAsync(content);
@@ -305,7 +314,8 @@ export default function ChatClient() {
     confirmIntegration.isPending ||
     activateIntegration.isPending ||
     resolveApproval.isPending ||
-    uploadLogo.isPending;
+    uploadLogo.isPending ||
+    uploadAsset.isPending;
 
   const thinkingActivity = chatState.data?.activity;
 

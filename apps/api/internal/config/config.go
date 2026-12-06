@@ -50,6 +50,10 @@ type Config struct {
 	R2SecretAccessKey         string
 	R2Bucket                  string
 	R2PublicBaseURL           string
+	StorageProvider           string
+	S3Bucket                  string
+	S3Region                  string
+	S3PublicBaseURL           string
 	ExaAPIKey                 string
 	TwilioAccountSID          string
 	TwilioAuthToken           string
@@ -104,6 +108,10 @@ func Load() (Config, error) {
 		R2SecretAccessKey:         os.Getenv("R2_SECRET_ACCESS_KEY"),
 		R2Bucket:                  os.Getenv("R2_BUCKET"),
 		R2PublicBaseURL:           os.Getenv("R2_PUBLIC_BASE_URL"),
+		StorageProvider:           env("STORAGE_PROVIDER", "r2"),
+		S3Bucket:                  os.Getenv("S3_BUCKET"),
+		S3Region:                  env("S3_REGION", "eu-north-1"),
+		S3PublicBaseURL:           os.Getenv("S3_PUBLIC_BASE_URL"),
 		ExaAPIKey:                 os.Getenv("EXA_API_KEY"),
 		TwilioAccountSID:          os.Getenv("TWILIO_ACCOUNT_SID"),
 		TwilioAuthToken:           os.Getenv("TWILIO_AUTH_TOKEN"),

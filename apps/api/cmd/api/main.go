@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -62,9 +63,14 @@ func main() {
 	twilioClient := twilio.New(cfg)
 	contactService := contact.New(control, tenants, twilioClient, cfg)
 	memoryService := memory.NewService(cfg.PineconeAPIKey, cfg.PineconeIndexHost, cfg.PineconeAPIVersion, cfg.PineconeTextField)
-	r2Storage := storage.NewR2(cfg.R2AccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2Bucket, cfg.R2PublicBaseURL)
+	var objectStorage *storage.R2
+	if strings.EqualFold(strings.TrimSpace(cfg.StorageProvider), "s3") && strings.TrimSpace(cfg.S3Bucket) != "" {
+		objectStorage = storage.NewS3(cfg.S3Region, cfg.S3Bucket, cfg.S3PublicBaseURL)
+	} else {
+		objectStorage = storage.NewR2(cfg.R2AccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey, cfg.R2Bucket, cfg.R2PublicBaseURL)
+	}
 	exaSearch := search.NewExa(cfg.ExaAPIKey)
-	docService := documents.NewService(r2Storage)
+	docService := documents.NewService(objectStorage)
 	agentRunner := agent.NewRunner(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel, composioClient, memoryService, exaSearch, docService, contactService)
 	agentComputer := computer.New(control, tenants, composioClient, memoryService, agentRunner)
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
@@ -75,7 +81,7 @@ func main() {
 
 	triggersService := triggers.NewService(control, composioClient, agentComputer, cfg.ComposioWebhookSecret, cfg.ComposioWebhookURL)
 	twilioHookService := twiliohook.New(control, tenants, agentComputer, cfg)
-	chatService := chat.NewService(control, tenants, composioClient, memoryService, r2Storage, agentRunner, agentComputer, contactService, triggersService)
+	chatService := chat.NewService(control, tenants, composioClient, memoryService, objectStorage, agentRunner, agentComputer, contactService, triggersService)
 	server := httpapi.New(cfg, control, tenants, authService, onboardingService, chatService, contactService, triggersService, twilioHookService, geoResolver)
 
 	httpServer := &http.Server{

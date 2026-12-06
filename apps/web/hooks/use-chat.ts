@@ -298,3 +298,44 @@ export function useUploadLogo() {
     },
   });
 }
+
+export type UploadedAsset = {
+  url: string;
+  name: string;
+  content_type: string;
+  size: number;
+};
+
+export function useUploadAsset() {
+  const { getToken } = useAuth({ treatPendingAsSignedOut: false });
+
+  return useMutation({
+    mutationFn: async (file: File) => {
+      const baseUrl = process.env.NEXT_PUBLIC_API_URL;
+      if (!baseUrl) {
+        throw new Error("NEXT_PUBLIC_API_URL is not configured");
+      }
+      const token = await getToken();
+      const form = new FormData();
+      form.append("file", file);
+      const headers = new Headers();
+      if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      const response = await fetch(`${baseUrl}/v1/assets`, {
+        method: "POST",
+        headers,
+        body: form,
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(
+          body?.error || `Request failed with status ${response.status}`,
+        );
+      }
+      return (await response.json()) as UploadedAsset;
+    },
+  });
+}

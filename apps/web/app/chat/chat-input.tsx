@@ -7,11 +7,11 @@ import { IoMdAdd, IoMdArrowUp, IoMdClose } from "react-icons/io";
 export function ChatInput({
   onSend,
 }: {
-  onSend?: (message: string, image?: File | null) => void;
+  onSend?: (message: string, file?: File | null) => void;
 }) {
   const [value, setValue] = useState("");
   const [expanded, setExpanded] = useState(false);
-  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [attachment, setAttachment] = useState<File | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -22,13 +22,13 @@ export function ChatInput({
     element.style.height = "auto";
     const nextHeight = Math.min(element.scrollHeight, 160);
     element.style.height = `${nextHeight}px`;
-    setExpanded(nextHeight > 24 || Boolean(imageFile));
+    setExpanded(nextHeight > 24 || Boolean(attachment));
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0] ?? null;
     if (file) {
-      setImageFile(file);
+      setAttachment(file);
       setExpanded(true);
     }
     event.target.value = "";
@@ -36,11 +36,11 @@ export function ChatInput({
 
   const handleSend = () => {
     const message = value.trim();
-    if (!message && !imageFile) return;
+    if (!message && !attachment) return;
 
-    onSend?.(message, imageFile);
+    onSend?.(message, attachment);
     setValue("");
-    setImageFile(null);
+    setAttachment(null);
     setExpanded(false);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
   };
@@ -50,36 +50,36 @@ export function ChatInput({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.pdf,.csv,.txt,.xls,.xlsx,application/pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         onChange={handleFileChange}
         className="hidden"
       />
       <div className="group relative w-fit">
         <button
           type="button"
-          aria-label="Upload image"
+          aria-label="Upload file"
           onClick={() => fileInputRef.current?.click()}
           className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-[var(--bg-quaternary)] bg-tertiary text-primary transition-colors hover:bg-quaternary"
         >
           <IoMdAdd size={20} />
         </button>
         <span className="pointer-events-none absolute bottom-full left-1/2 z-20 mb-2 -translate-x-1/2 whitespace-nowrap rounded-lg bg-secondary px-2 py-1 text-xs text-primary opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
-          Upload image
+          Upload file
         </span>
       </div>
       <motion.div
         initial={false}
-        animate={{ borderRadius: expanded || imageFile ? 16 : 9999 }}
+        animate={{ borderRadius: expanded || attachment ? 16 : 9999 }}
         transition={{ duration: 0.18, ease: "easeOut" }}
         className="flex min-h-10 flex-1 flex-wrap items-center gap-2 bg-tertiary px-4 py-2"
       >
-        {imageFile && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-xs text-primary">
-            <span>@image</span>
+        {attachment && (
+          <span className="inline-flex max-w-full items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-xs text-primary">
+            <span className="truncate">{attachment.name}</span>
             <button
               type="button"
-              aria-label="Remove image"
-              onClick={() => setImageFile(null)}
+              aria-label="Remove file"
+              onClick={() => setAttachment(null)}
               className="cursor-pointer text-subtle hover:text-primary"
             >
               <IoMdClose size={12} />

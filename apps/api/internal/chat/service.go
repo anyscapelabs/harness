@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -1089,10 +1090,77 @@ func (s *Service) SendWhatsAppDraft(ctx context.Context, clerkUserID, draftID st
 	return s.State(ctx, clerkUserID)
 }
 
+type AssetResult struct {
+	URL         string `json:"url"`
+	Name        string `json:"name"`
+	ContentType string `json:"content_type"`
+	Size        int    `json:"size"`
+}
+
+type assetType struct {
+	ext  string
+	mime string
+}
+
+var imageTypes = map[string]assetType{
+	"image/png":     {ext: "png", mime: "image/png"},
+	"image/jpeg":    {ext: "jpg", mime: "image/jpeg"},
+	"image/jpg":     {ext: "jpg", mime: "image/jpeg"},
+	"image/webp":    {ext: "webp", mime: "image/webp"},
+	"image/svg+xml": {ext: "svg", mime: "image/svg+xml"},
+	"image/gif":     {ext: "gif", mime: "image/gif"},
+}
+
+var assetTypesByMime = map[string]assetType{
+	"application/pdf":          {ext: "pdf", mime: "application/pdf"},
+	"text/csv":                 {ext: "csv", mime: "text/csv"},
+	"application/csv":          {ext: "csv", mime: "text/csv"},
+	"text/plain":               {ext: "txt", mime: "text/plain"},
+	"application/vnd.ms-excel": {ext: "xls", mime: "application/vnd.ms-excel"},
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+		ext: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	},
+}
+
+var assetTypesByExt = map[string]assetType{
+	".pdf":  {ext: "pdf", mime: "application/pdf"},
+	".csv":  {ext: "csv", mime: "text/csv"},
+	".txt":  {ext: "txt", mime: "text/plain"},
+	".xls":  {ext: "xls", mime: "application/vnd.ms-excel"},
+	".xlsx": {ext: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+}
+
+func baseContentType(contentType string) string {
+	return strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+}
+
+func resolveAssetType(contentType, filename string) (assetType, bool) {
+	if t, ok := imageTypes[baseContentType(contentType)]; ok {
+		return t, true
+	}
+	if t, ok := assetTypesByMime[baseContentType(contentType)]; ok {
+		return t, true
+	}
+	if t, ok := assetTypesByExt[strings.ToLower(filepath.Ext(filename))]; ok {
+		return t, true
+	}
+	return assetType{}, false
+}
+
 func (s *Service) UploadLogo(ctx context.Context, clerkUserID, contentType string, data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", errors.New("logo file is empty")
 	}
+	ct := baseContentType(contentType)
+	logoType, ok := imageTypes[ct]
+	if !ok {
+		if ct == "" {
+			logoType = imageTypes["image/png"]
+		} else {
+			return "", errors.New("logo must be a png, jpg, webp, gif or svg image")
+		}
+	}
+
 	user, err := s.store.UserByClerkID(ctx, clerkUserID)
 	if err != nil {
 		return "", err
@@ -1103,17 +1171,8 @@ func (s *Service) UploadLogo(ctx context.Context, clerkUserID, contentType strin
 	}
 	defer db.Close()
 
-	ext := "png"
-	if strings.Contains(contentType, "jpeg") || strings.Contains(contentType, "jpg") {
-		ext = "jpg"
-	} else if strings.Contains(contentType, "webp") {
-		ext = "webp"
-	} else if strings.Contains(contentType, "svg") {
-		ext = "svg"
-	}
-
-	key := fmt.Sprintf("tenants/%s/assets/logo.%s", user.TenantID, ext)
-	logoURL, err := s.r2.Upload(ctx, key, contentType, data)
+	key := fmt.Sprintf("tenants/%s/assets/logo.%s", user.TenantID, logoType.ext)
+	logoURL, err := s.r2.Upload(ctx, key, logoType.mime, data)
 	if err != nil {
 		return "", err
 	}
@@ -1121,6 +1180,38 @@ func (s *Service) UploadLogo(ctx context.Context, clerkUserID, contentType strin
 		return "", err
 	}
 	return logoURL, nil
+}
+
+func (s *Service) UploadAsset(ctx context.Context, clerkUserID, filename, contentType string, data []byte) (AssetResult, error) {
+	if len(data) == 0 {
+		return AssetResult{}, errors.New("file is empty")
+	}
+	asset, ok := resolveAssetType(contentType, filename)
+	if !ok {
+		return AssetResult{}, errors.New("unsupported file type: upload a pdf, csv, xls, xlsx, txt or image file")
+	}
+
+	user, err := s.store.UserByClerkID(ctx, clerkUserID)
+	if err != nil {
+		return AssetResult{}, err
+	}
+
+	name := strings.TrimSpace(filepath.Base(filename))
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = "upload." + asset.ext
+	}
+
+	key := fmt.Sprintf("tenants/%s/uploads/%s.%s", user.TenantID, id.New("ast"), asset.ext)
+	assetURL, err := s.r2.Upload(ctx, key, asset.mime, data)
+	if err != nil {
+		return AssetResult{}, err
+	}
+	return AssetResult{
+		URL:         assetURL,
+		Name:        name,
+		ContentType: asset.mime,
+		Size:        len(data),
+	}, nil
 }
 
 func (s *Service) seedOnboardingMessages(ctx context.Context, db *sql.DB, profile tenant.Onboarding) error {

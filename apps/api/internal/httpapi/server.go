@@ -105,6 +105,7 @@ func (s *Server) Router() http.Handler {
 		r.Get("/v1/permissions", s.permissionsList)
 		r.Put("/v1/permissions", s.permissionsUpdate)
 		r.Post("/v1/assets/logo", s.uploadLogo)
+		r.Post("/v1/assets", s.uploadAsset)
 	})
 	return r
 }
@@ -950,9 +951,6 @@ func (s *Server) uploadLogo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	contentType := header.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "image/png"
-	}
 	logoURL, err := s.chat.UploadLogo(r.Context(), claims.Subject, contentType, data)
 	if err != nil {
 		log.Printf("upload logo: %v", err)
@@ -960,6 +958,37 @@ func (s *Server) uploadLogo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"logo_url": logoURL})
+}
+
+func (s *Server) uploadAsset(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid multipart upload")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "file is required")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 10<<20))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "unable to read file")
+		return
+	}
+	contentType := header.Header.Get("Content-Type")
+	result, err := s.chat.UploadAsset(r.Context(), claims.Subject, header.Filename, contentType, data)
+	if err != nil {
+		log.Printf("upload asset: %v", err)
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func readJSON(r *http.Request, target any) error {
