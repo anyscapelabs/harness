@@ -1,7 +1,11 @@
 "use client";
 
 import { useMemo } from "react";
-import { IoDocumentTextOutline, IoImageOutline } from "react-icons/io5";
+import {
+  IoDocumentTextOutline,
+  IoImageOutline,
+  IoLinkOutline,
+} from "react-icons/io5";
 
 import { IosSpinner } from "@/components/ios-spinner";
 
@@ -18,6 +22,7 @@ export type ContentSegment =
 const fileMarkerRe = /\[file:\s*([^\]|]+?)\s*\|\s*([^\]]+?)\s*\]/g;
 const legacyFileRe = /\[Uploaded file:\s*([^(]+?)\s*\((https?:\/\/[^\s)]+)\)\]/g;
 const legacyLogoRe = /\[Uploaded logo:\s*(\S+?)\s*\]/g;
+const bareURLRe = /https?:\/\/[^\s<>()\[\]{}"']+/g;
 
 export function parseMessageContent(content: string): ContentSegment[] {
   type Match = { start: number; end: number; name: string; url?: string };
@@ -57,11 +62,36 @@ export function parseMessageContent(content: string): ContentSegment[] {
     if (!value) {
       return;
     }
+    // Bare URLs inside text become link chips too, so a URL never shows as
+    // plain text in the bubble.
+    let cursor = 0;
+    bareURLRe.lastIndex = 0;
+    for (
+      let m = bareURLRe.exec(value);
+      m;
+      m = bareURLRe.exec(value)
+    ) {
+      const before = value.slice(cursor, m.index);
+      if (before) {
+        const last = segments[segments.length - 1];
+        if (last?.type === "text") {
+          last.value += before;
+        } else {
+          segments.push({ type: "text", value: before });
+        }
+      }
+      segments.push({ type: "file", name: urlChipLabel(m[0]), url: m[0] });
+      cursor = m.index + m[0].length;
+    }
+    const rest = value.slice(cursor);
+    if (!rest) {
+      return;
+    }
     const last = segments[segments.length - 1];
     if (last?.type === "text") {
-      last.value += value;
+      last.value += rest;
     } else {
-      segments.push({ type: "text", value });
+      segments.push({ type: "text", value: rest });
     }
   };
   let cursor = 0;
@@ -77,6 +107,22 @@ export function parseMessageContent(content: string): ContentSegment[] {
   return segments;
 }
 
+// urlChipLabel shortens a URL for chip display: host plus a trimmed tail.
+function urlChipLabel(rawURL: string): string {
+  let label = rawURL.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  try {
+    const parsed = new URL(rawURL);
+    const tail = parsed.pathname.split("/").filter(Boolean).pop() || "";
+    const tailClean = decodeURIComponent(tail).replace(/\.[a-z0-9]{1,5}$/i, "");
+    label = tailClean
+      ? `${parsed.hostname} · ${tailClean}`
+      : parsed.hostname;
+  } catch {
+    // keep the stripped raw URL
+  }
+  return label.length > 42 ? `${label.slice(0, 42)}…` : label;
+}
+
 export function AttachmentChip({
   name,
   url,
@@ -87,7 +133,12 @@ export function AttachmentChip({
   uploading?: boolean;
 }) {
   const isImage = /\.(png|jpe?g|gif|webp|svg)$/i.test(name);
-  const Icon = isImage ? IoImageOutline : IoDocumentTextOutline;
+  const looksLikeFile = /\.(pdf|csv|txt|docx?|xlsx?|md|log|tsv|json)$/i.test(name) || isImage;
+  const Icon = isImage
+    ? IoImageOutline
+    : looksLikeFile
+      ? IoDocumentTextOutline
+      : IoLinkOutline;
   const className =
     "my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-full bg-secondary px-2.5 py-1 text-xs text-primary align-middle";
   const body = (

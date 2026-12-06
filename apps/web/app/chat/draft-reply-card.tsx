@@ -6,6 +6,7 @@ import { IoCheckmark } from "react-icons/io5";
 
 import { useToast } from "@/components/toast";
 import { useSendDraft } from "@/hooks/use-chat";
+import { AttachmentChip } from "./attachment-chip";
 
 export type DraftReplyData = {
   draft_id?: string;
@@ -14,6 +15,7 @@ export type DraftReplyData = {
   body: string;
   cc?: string;
   bcc?: string;
+  attachment?: { name?: string; url?: string } | null;
   status?: "draft" | "sending" | "sent" | "failed";
   error?: string;
 };
@@ -167,6 +169,14 @@ export function DraftReplyCard({ data }: { data: DraftReplyData }) {
           <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-secondary">
             {body}
           </p>
+          {data.attachment?.url && (
+            <div className="mt-2">
+              <AttachmentChip
+                name={data.attachment.name || "Document"}
+                url={data.attachment.url}
+              />
+            </div>
+          )}
         </div>
       </div>
 

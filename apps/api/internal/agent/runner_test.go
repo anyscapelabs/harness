@@ -95,8 +95,39 @@ func TestCapToolResultNoInvalidUTF8InJSON(t *testing.T) {
 	}
 }
 
-func TestEnsureTrailingUserMessage(t *testing.T) {
-	// History ending with an assistant message (typical routine run) must
+func TestWithImageContent(t *testing.T) {
+	// An image attachment marker upgrades the message to multimodal content
+	// so the model actually sees the image (e.g. a newly uploaded logo).
+	in := "Uploaded my business logo [file: logo.png | https://files.example.com/logo.png]"
+	msg := withImageContent("user", in)
+	parts, ok := msg.Content.([]map[string]any)
+	if !ok {
+		t.Fatalf("expected multimodal content, got %T", msg.Content)
+	}
+	if len(parts) != 2 {
+		t.Fatalf("expected text + image parts, got %d", len(parts))
+	}
+	if parts[1]["type"] != "image_url" {
+		t.Fatalf("second part should be image_url: %v", parts[1])
+	}
+	if text, _ := parts[0]["text"].(string); strings.Contains(text, "logo.png") {
+		t.Fatalf("image marker should be stripped from text: %q", text)
+	}
+
+	// Non-image attachments stay as plain text with the marker intact.
+	plain := "Uploaded a file [file: catalog.xlsx | https://files.example.com/catalog.xlsx]"
+	kept := withImageContent("user", plain)
+	if _, ok := kept.Content.(string); !ok {
+		t.Fatalf("non-image message should stay textual, got %T", kept.Content)
+	}
+
+	// Assistant messages are never upgraded.
+	if msg := withImageContent("assistant", in); msg.Role != "assistant" {
+		t.Fatalf("role changed")
+	}
+}
+
+func TestEnsureTrailingUserMessage(t *testing.T) {	// History ending with an assistant message (typical routine run) must
 	// gain a user turn; this is what made scheduled routines fail with 400.
 	in := []chatMessage{
 		{Role: "system", Content: "sys"},

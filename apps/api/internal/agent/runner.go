@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -825,9 +826,72 @@ func historyMessages(history []tenant.ChatMessage) []chatMessage {
 		if role != "assistant" && role != "user" && role != "system" {
 			role = "user"
 		}
-		out = append(out, chatMessage{Role: role, Content: msg.Content})
+		out = append(out, withImageContent(role, msg.Content))
 	}
 	return pairedHistory(out)
+}
+
+var (
+	fileMarkerRe      = regexp.MustCompile(`\[file:\s*[^\]|]+\s*\|\s*([^\]]+)\]`)
+	imageExtensionRe  = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|webp|svg)$`)
+)
+
+// extractImageAttachmentURLs returns the URLs of image attachments embedded
+// in a message via [file: name | url] markers.
+func extractImageAttachmentURLs(content string) []string {
+	var urls []string
+	for _, match := range fileMarkerRe.FindAllStringSubmatch(content, -1) {
+		rawURL := strings.TrimSpace(match[1])
+		if rawURL == "" {
+			continue
+		}
+		pathPart := rawURL
+		if parsed, err := url.Parse(rawURL); err == nil && parsed.Path != "" {
+			pathPart = parsed.Path
+		}
+		if imageExtensionRe.MatchString(pathPart) {
+			urls = append(urls, rawURL)
+		}
+	}
+	return urls
+}
+
+// stripImageMarkers removes image file markers from the text so the same
+// attachment is not described twice once the image itself is attached.
+func stripImageMarkers(content string) string {
+	return strings.TrimSpace(fileMarkerRe.ReplaceAllStringFunc(content, func(match string) string {
+		submatches := fileMarkerRe.FindStringSubmatch(match)
+		if len(submatches) > 1 && imageExtensionRe.MatchString(strings.TrimSpace(submatches[1])) {
+			return ""
+		}
+		return match
+	}))
+}
+
+// withImageContent upgrades a user message that carries image attachments to
+// multimodal content, so the model actually sees the image instead of only a
+// URL string — that is how an uploaded logo or photo updates the model's
+// understanding of the conversation.
+func withImageContent(role, content string) chatMessage {
+	if role != "user" {
+		return chatMessage{Role: role, Content: content}
+	}
+	imageURLs := extractImageAttachmentURLs(content)
+	if len(imageURLs) == 0 {
+		return chatMessage{Role: role, Content: content}
+	}
+	text := stripImageMarkers(content)
+	parts := make([]map[string]any, 0, len(imageURLs)+1)
+	if text != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": text})
+	}
+	for _, imageURL := range imageURLs {
+		parts = append(parts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": imageURL},
+		})
+	}
+	return chatMessage{Role: role, Content: parts}
 }
 
 func pairedHistory(messages []chatMessage) []chatMessage {
@@ -1056,11 +1120,13 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 
 	case "draft_email":
 		var args struct {
-			To      string `json:"to"`
-			Subject string `json:"subject"`
-			Body    string `json:"body"`
-			CC      string `json:"cc"`
-			BCC     string `json:"bcc"`
+			To             string `json:"to"`
+			Subject        string `json:"subject"`
+			Body           string `json:"body"`
+			CC             string `json:"cc"`
+			BCC            string `json:"bcc"`
+			AttachmentURL  string `json:"attachment_url"`
+			AttachmentName string `json:"attachment_name"`
 		}
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 			return `{"error":"invalid email draft"}`, false
@@ -1069,6 +1135,14 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 		args.Subject = strings.TrimSpace(args.Subject)
 		if args.To == "" || args.Subject == "" || strings.TrimSpace(args.Body) == "" {
 			return `{"error":"to, subject, and body are required"}`, false
+		}
+		var attachment map[string]string
+		if url := strings.TrimSpace(args.AttachmentURL); strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
+			name := strings.TrimSpace(args.AttachmentName)
+			if name == "" {
+				name = attachmentNameFromURL(url)
+			}
+			attachment = map[string]string{"url": url, "name": name}
 		}
 		draftID := id.New("msg")
 		providers := make([]string, 0, len(input.Integrations))
@@ -1086,6 +1160,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			"bcc":       strings.TrimSpace(args.BCC),
 			"tool_slug": composio.SendEmailToolFor(providers),
 			"status":    "draft",
+			"attachment": attachment,
 		})
 		_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{
 			ID:         draftID,
@@ -1098,7 +1173,11 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
 		events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
-		return fmt.Sprintf(`{"status":"awaiting_send","draft_id":%q,"to":%q,"note":"The draft card is shown to the user. Ask them to review it and press Send; the app sends it."}`, draftID, args.To), true
+		note := "The draft card is shown to the user. Ask them to review it and press Send; the app sends it."
+		if attachment != nil {
+			note = fmt.Sprintf("The draft includes %s as an attachment and it is the only card the owner needs to act on. Ask them to review it and press Send.", attachment["name"])
+		}
+		return fmt.Sprintf(`{"status":"awaiting_send","draft_id":%q,"to":%q,"note":%q}`, draftID, args.To, note), true
 
 	case "draft_whatsapp":
 		var args struct {
@@ -1461,6 +1540,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			Tax          string               `json:"tax"`
 			Total        string               `json:"total"`
 			Note         string               `json:"note"`
+			SuppressCard bool                 `json:"suppress_card"`
 		}
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 			return `{"error":"invalid document arguments"}`, false
@@ -1487,6 +1567,12 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 		})
 		if err != nil {
 			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		if args.SuppressCard {
+			// The document rides inside an email draft instead; no separate
+			// card so the owner reviews exactly one thing.
+			encoded, _ := json.Marshal(res)
+			return string(encoded), false
 		}
 		cardPayload, _ := json.Marshal(map[string]any{
 			"kind":    res.Kind,
@@ -1582,6 +1668,8 @@ func buildSystemPrompt(profile tenant.Onboarding, integrations []tenant.Integrat
 		"When the owner assigns a task needing tools, first send one short acknowledgement separate from the final result, then work.",
 		"For Gmail, list the gmail toolkit and call GMAIL_FETCH_EMAILS with an explicit max_results (for example 20; the default is only 1) and a query when useful; request full payload (include_payload enabled) because message bodies are compacted automatically for you. Page through nextPageToken until it is absent before treating the mailbox as fully reviewed. If a result says it was truncated, fetch the next page or a smaller one and continue.",
 		"When the owner uploads a file (CSV, spreadsheet, TXT), read it with run_computer_command using the file URL from the conversation: op=preview or op=rows for parsed rows, or read-only commands like head, tail, grep, cut, sort on the sandbox copy. Never say you cannot open files.",
+		"Images the owner sends are visible to you; describe what you actually see, not the URL. A newly uploaded business logo is saved to the profile automatically, so the logo is already up to date — confirm it and never say the logo is missing or ask for it again.",
+		"To email a quote, receipt, or invoice: create the document once with suppress_card=true, then call draft_email exactly once with attachment_url set to the returned pdf_url. The single draft card with the attachment is the only thing the owner reviews; never present a separate document card for the same request.",
 		"When something needs owner attention or someone must handle it, call create_inbox_item with title, details, action, urgency, source, and due_at when known. Close inbox items only after actually handled.",
 		"A one-shot reminder is NOT a repeating routine. Use create_inbox_item with due_at and remind the owner, or explicitly say you cannot schedule a one-time reminder; never silently create a repeating routine.",
 		"Only create_routine for explicitly repeated work. Use 5-field cron (minute hour day month weekday) in the owner's timezone and call list_routines first to avoid duplicates. To change or remove an existing routine, call list_routines to get its ID, then update_routine or delete_routine.",
@@ -1682,7 +1770,7 @@ func toolDefinitions() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "draft_email",
-				"description": "Prepare an email for the user to review, edit, and send. Use this for every email the user wants sent. The user sends it from the draft card; you must never send email yourself.",
+				"description": "Prepare an email for the user to review, edit, and send. Use this for every email the user wants sent. The user sends it from the draft card; you must never send email yourself. For quotes, receipts, and invoices: create the document first with suppress_card=true, then draft ONE email attaching it with attachment_url — the draft card is the only card the owner reviews.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -1691,6 +1779,14 @@ func toolDefinitions() []map[string]any {
 						"body":    map[string]any{"type": "string", "description": "Plain-text email body."},
 						"cc":      map[string]any{"type": "string", "description": "Optional CC addresses, comma separated."},
 						"bcc":     map[string]any{"type": "string", "description": "Optional BCC addresses, comma separated."},
+						"attachment_url": map[string]any{
+							"type":        "string",
+							"description": "Optional URL of a document to attach (for example the pdf_url returned by create_document_pdf). The file is attached to the email when it is sent.",
+						},
+						"attachment_name": map[string]any{
+							"type":        "string",
+							"description": "Optional file name for the attachment, e.g. Invoice-0042.pdf.",
+						},
 					},
 					"required": []string{"to", "subject", "body"},
 				},
@@ -1915,7 +2011,7 @@ func toolDefinitions() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "create_document_pdf",
-				"description": "Render a quote, receipt, or invoice HTML template to PDF, store it in R2, and present a document card.",
+				"description": "Render a quote, receipt, or invoice HTML template to PDF and store it. Returns the pdf_url. Set suppress_card=true when the document will be attached to an email (draft_email attachment_url), so the owner reviews only the single draft card instead of two cards.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -1937,10 +2033,11 @@ func toolDefinitions() []map[string]any {
 								"required": []string{"description", "amount"},
 							},
 						},
-						"subtotal": map[string]any{"type": "string"},
-						"tax":      map[string]any{"type": "string"},
-						"total":    map[string]any{"type": "string"},
-						"note":     map[string]any{"type": "string"},
+						"subtotal":      map[string]any{"type": "string"},
+						"tax":           map[string]any{"type": "string"},
+						"total":         map[string]any{"type": "string"},
+						"note":          map[string]any{"type": "string"},
+						"suppress_card": map[string]any{"type": "boolean", "description": "Set true when attaching this document to an email draft; hides the separate document card."},
 					},
 					"required": []string{"kind", "customer_name", "items", "total"},
 				},
@@ -2033,8 +2130,13 @@ func formatIntegrations(items []tenant.Integration) string {
 	return strings.Join(parts, ", ")
 }
 
-func acknowledgementText(raw string) string {
-	text := cleanPlainText(raw)
+// attachmentNameFromURL derives a friendly attachment file name from a
+// stored document URL, stripping query strings and path noise.
+func attachmentNameFromURL(rawURL string) string {
+	return composio.AttachmentNameFromURL(rawURL)
+}
+
+func acknowledgementText(raw string) string {	text := cleanPlainText(raw)
 	if text == "" {
 		return "Got it. I'll take care of that."
 	}

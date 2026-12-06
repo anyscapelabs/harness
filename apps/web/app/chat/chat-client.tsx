@@ -81,6 +81,7 @@ function parseDraftReplyPayload(raw: string): DraftReplyData {
       body: parsed.body || "",
       cc: parsed.cc,
       bcc: parsed.bcc,
+      attachment: parsed.attachment || null,
       status:
         parsed.status === "sent" ||
         parsed.status === "sending" ||

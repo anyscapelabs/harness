@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -831,15 +834,21 @@ type SendDraftInput struct {
 }
 
 type draftReplyPayload struct {
-	DraftID  string `json:"draft_id"`
-	To       string `json:"to"`
-	Subject  string `json:"subject"`
-	Body     string `json:"body"`
-	CC       string `json:"cc,omitempty"`
-	BCC      string `json:"bcc,omitempty"`
-	ToolSlug string `json:"tool_slug,omitempty"`
-	Status   string `json:"status"`
-	Error    string `json:"error,omitempty"`
+	DraftID    string           `json:"draft_id"`
+	To         string           `json:"to"`
+	Subject    string           `json:"subject"`
+	Body       string           `json:"body"`
+	CC         string           `json:"cc,omitempty"`
+	BCC        string           `json:"bcc,omitempty"`
+	ToolSlug   string           `json:"tool_slug,omitempty"`
+	Status     string           `json:"status"`
+	Error      string           `json:"error,omitempty"`
+	Attachment *draftAttachment `json:"attachment,omitempty"`
+}
+
+type draftAttachment struct {
+	URL  string `json:"url"`
+	Name string `json:"name"`
 }
 
 func (s *Service) SendDraft(ctx context.Context, clerkUserID, draftID string, input SendDraftInput) (StateResult, error) {
@@ -929,13 +938,29 @@ func (s *Service) SendDraft(ctx context.Context, clerkUserID, draftID string, in
 		_ = tenant.UpdateChatMessagePayload(ctx, db, draftMsg.ID, string(encoded))
 	}
 
-	out, execErr := s.composio.ExecuteTool(ctx, toolSlug, user.ID, composio.BuildEmailArguments(
+	args := composio.BuildEmailArguments(
 		draft.To,
 		draft.Subject,
 		draft.Body,
 		draft.CC,
 		draft.BCC,
-	))
+	)
+	if draft.Attachment != nil && strings.TrimSpace(draft.Attachment.URL) != "" {
+		if attached := attachDraftFile(ctx, s.composio, draft.Attachment); attached != nil {
+			args = composio.BuildEmailArgumentsWithAttachments(
+				draft.To, draft.Subject, draft.Body, draft.CC, draft.BCC, attached,
+			)
+		} else {
+			// The attachment could not be staged; include a download link so
+			// the email still carries the document instead of failing.
+			draft.Body = strings.TrimSpace(draft.Body) + "\n\nDocument: " + strings.TrimSpace(draft.Attachment.URL)
+			args = composio.BuildEmailArguments(
+				draft.To, draft.Subject, draft.Body, draft.CC, draft.BCC,
+			)
+		}
+	}
+
+	out, execErr := s.composio.ExecuteTool(ctx, toolSlug, user.ID, args)
 	if execErr != nil {
 		draft.Status = "failed"
 		draft.Error = execErr.Error()
@@ -1394,8 +1419,91 @@ func (s *Service) prepareContext(ctx context.Context, db *sql.DB, tenantID, quer
 	return state.Summary, unsummarized, memories
 }
 
-func findIntegration(ctx context.Context, db *sql.DB, provider string) tenant.Integration {
-	items, err := tenant.ListIntegrations(ctx, db)
+// maxDraftAttachmentBytes matches the email providers' attachment ceiling
+// with margin for base64 encoding (20 MiB raw).
+const maxDraftAttachmentBytes = 18 << 20
+
+var draftHTTPClient = &http.Client{Timeout: 45 * time.Second}
+
+// attachDraftFile downloads the draft's document and stages it in Composio
+// file storage for the email tools' attachment field. Any failure returns
+// nil so the caller self-heals with a download link instead of failing.
+func attachDraftFile(ctx context.Context, client *composio.Client, attachment *draftAttachment) []map[string]any {
+	if client == nil || attachment == nil {
+		return nil
+	}
+	downloadURL := strings.TrimSpace(attachment.URL)
+	if !strings.HasPrefix(downloadURL, "http://") && !strings.HasPrefix(downloadURL, "https://") {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return nil
+	}
+	res, err := draftHTTPClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxDraftAttachmentBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxDraftAttachmentBytes {
+		return nil
+	}
+	name := strings.TrimSpace(attachment.Name)
+	if name == "" {
+		name = composio.AttachmentNameFromURL(downloadURL)
+	}
+	mimetype := draftMimeType(name, res.Header.Get("Content-Type"))
+	s3key, err := client.UploadEmailAttachment(ctx, name, mimetype, data)
+	if err != nil {
+		log.Printf("draft attachment upload: %v", err)
+		return nil
+	}
+	return []map[string]any{{
+		"name":     name,
+		"mimetype": mimetype,
+		"s3key":    s3key,
+	}}
+}
+
+// draftMimeType resolves the attachment MIME type from the file name, with
+// the response content type as a hint. Email tools require a "/" in it.
+func draftMimeType(name, contentType string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case ".pdf":
+		return "application/pdf"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	case ".csv":
+		return "text/csv"
+	case ".txt":
+		return "text/plain"
+	case ".doc":
+		return "application/msword"
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".xls":
+		return "application/vnd.ms-excel"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+	if ct := strings.TrimSpace(strings.Split(contentType, ";")[0]); strings.Contains(ct, "/") {
+		return ct
+	}
+	return "application/octet-stream"
+}
+
+func findIntegration(ctx context.Context, db *sql.DB, provider string) tenant.Integration {	items, err := tenant.ListIntegrations(ctx, db)
 	if err != nil {
 		return tenant.Integration{}
 	}
