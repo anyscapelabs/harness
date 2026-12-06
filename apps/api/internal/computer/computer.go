@@ -210,11 +210,16 @@ func (c *Computer) runJob(rootCtx context.Context, job store.AgentJob) {
 				}
 			}
 		}
+		// Tell subscribers the job reached its final state; the UI re-fetches
+		// and stops showing the thinking indicator. Emitted after the store
+		// write so the resulting refetch sees the settled state.
+		events.Emit(job.UserID, events.TypeJobUpdated, events.TopicJobs, map[string]any{"job_id": job.ID, "source": job.Source, "status": "failed"})
 		return
 	}
 	writeCtx, writeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	_ = c.store.CompleteJob(writeCtx, job.ID)
 	writeCancel()
+	events.Emit(job.UserID, events.TypeJobUpdated, events.TopicJobs, map[string]any{"job_id": job.ID, "source": job.Source, "status": "completed"})
 }
 
 func (c *Computer) handleChatJob(ctx context.Context, db tenant.SQLDB, user store.User, profile tenant.Onboarding, rawPayload string) error {

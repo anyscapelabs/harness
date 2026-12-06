@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"argus-harness/apps/api/internal/composio"
@@ -18,6 +20,7 @@ import (
 	"argus-harness/apps/api/internal/events"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/store"
+	"argus-harness/apps/api/internal/tenant"
 )
 
 type Service struct {
@@ -26,16 +29,134 @@ type Service struct {
 	computer      *computer.Computer
 	webhookSecret string
 	webhookURL    string
+	tenants       *tenant.Provisioner
+
+	// secretMu guards liveSecret, the authoritative signing secret fetched
+	// from the project's webhook subscription. Composio signs deliveries
+	// with the subscription secret, so it outranks the static env value.
+	secretMu   sync.RWMutex
+	liveSecret string
 }
 
-func NewService(control *store.Store, composioClient *composio.Client, comp *computer.Computer, webhookSecret, webhookURL string) *Service {
+func NewService(control *store.Store, composioClient *composio.Client, comp *computer.Computer, webhookSecret, webhookURL string, tenants *tenant.Provisioner) *Service {
 	return &Service{
 		store:         control,
 		composio:      composioClient,
 		computer:      comp,
 		webhookSecret: strings.TrimSpace(webhookSecret),
 		webhookURL:    strings.TrimSpace(webhookURL),
+		tenants:       tenants,
 	}
+}
+
+// Start runs the watcher reconciliation loop: it ensures the project webhook
+// subscription exists and every connected integration has live trigger
+// instances, healing integrations connected before this feature existed and
+// instances Composio dropped. It runs at startup and every 15 minutes.
+func (s *Service) Start(ctx context.Context) {
+	go func() {
+		// Small startup delay so the API is fully ready before outbound calls.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+		s.Reconcile(ctx)
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.Reconcile(ctx)
+			}
+		}
+	}()
+}
+
+// Reconcile makes delivery and trigger instances converge on the desired
+// state. Every step is resilient: one failing user or trigger never blocks
+// the rest, and failures are recorded on the watcher rows for the UI.
+func (s *Service) Reconcile(ctx context.Context) {
+	if !s.composio.Configured() {
+		return
+	}
+	if s.webhookURL == "" {
+		log.Printf("watcher reconcile skipped: COMPOSIO_WEBHOOK_URL is not configured; events cannot be delivered")
+		return
+	}
+
+	// 1. Ensure the project webhook subscription points at us and learn the
+	// live signing secret so verification self-heals.
+	subCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	secret, err := s.composio.EnsureWebhookSubscription(subCtx, s.webhookURL)
+	cancel()
+	if err != nil {
+		log.Printf("watcher reconcile webhook subscription: %v", err)
+	} else {
+		if usable := usableSecret(secret); usable != "" {
+			s.secretMu.Lock()
+			s.liveSecret = usable
+			s.secretMu.Unlock()
+		}
+	}
+
+	// 2. What is already live on Composio's side.
+	listCtx, cancelList := context.WithTimeout(ctx, 30*time.Second)
+	active, err := s.composio.ListActiveTriggerInstances(listCtx)
+	cancelList()
+	if err != nil {
+		log.Printf("watcher reconcile list active: %v", err)
+		active = nil
+	}
+	activeByKey := make(map[string]bool, len(active))
+	for _, item := range active {
+		activeByKey[item.ConnectedAccountID+"|"+strings.ToUpper(item.TriggerSlug)] = true
+	}
+
+	// 3. For each provisioned user, ensure every connected integration has
+	// its trigger types registered.
+	users, err := s.store.ListUsers(ctx)
+	if err != nil {
+		log.Printf("watcher reconcile list users: %v", err)
+		return
+	}
+	for _, user := range users {
+		if user.OnboardingState != "provisioned" {
+			continue
+		}
+		if err := s.reconcileUser(ctx, user, activeByKey); err != nil {
+			log.Printf("watcher reconcile user %s: %v", user.ID, err)
+		}
+	}
+}
+
+func (s *Service) reconcileUser(ctx context.Context, user store.User, activeByKey map[string]bool) error {
+	db, _, err := s.tenants.DB(ctx, user)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	integrations, err := tenant.ListIntegrations(ctx, db)
+	if err != nil {
+		return err
+	}
+	for _, item := range integrations {
+		if item.Status != "connected" {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(item.Provider))
+		if provider == "gmail" {
+			provider = "googlesuper"
+		}
+		if provider == "" {
+			continue
+		}
+		s.EnsureWatchers(ctx, user.ID, provider, item.ExternalID, activeByKey)
+	}
+	return nil
 }
 
 // defaultTriggerSlugs are used when Composio cannot list trigger types for a
@@ -46,12 +167,11 @@ var defaultTriggerSlugs = map[string][]string{
 
 // EnsureWatchers registers real-time watchers for EVERYTHING a connected
 // provider can emit: it enumerates every Composio trigger type for the
-// provider's toolkit and registers each one, instead of only watching new
-// mail. Every state change is published in real time (watcher.updated) so
-// subscribers see status flips without polling. Registration is per-trigger
-// resilient: one failing trigger never blocks the rest, and each trigger's
-// status is recorded independently in the watchers table.
-func (s *Service) EnsureWatchers(ctx context.Context, userID, provider, accountID string) {
+// provider's toolkit and upserts each one. Upserts are idempotent, so this
+// is safe to run repeatedly (reconciliation, re-activation). Trigger types
+// that require configuration we cannot supply are skipped. Every state is
+// recorded in the watchers table and published live.
+func (s *Service) EnsureWatchers(ctx context.Context, userID, provider, accountID string, activeByKey map[string]bool) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "gmail" {
 		provider = "googlesuper"
@@ -71,12 +191,35 @@ func (s *Service) EnsureWatchers(ctx context.Context, userID, provider, accountI
 		}
 		return
 	}
-	cfg := map[string]any{}
-	if s.webhookURL != "" {
-		cfg["webhook_url"] = s.webhookURL
+	if s.webhookURL == "" {
+		for _, triggerSlug := range triggerSlugs {
+			watcher := store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, Status: "not_watching", Error: "event delivery is not configured (COMPOSIO_WEBHOOK_URL missing)", UpdatedAt: now}
+			_ = s.store.UpsertWatcher(ctx, watcher)
+			s.publishWatcher(userID, watcher)
+		}
+		return
 	}
 	for _, triggerSlug := range triggerSlugs {
-		triggerID, err := s.composio.EnableTrigger(ctx, triggerSlug, accountID, userID, cfg)
+		if activeByKey != nil && activeByKey[accountID+"|"+strings.ToUpper(triggerSlug)] {
+			// Already live on Composio's side: keep the local record healthy
+			// without another round trip.
+			existing, _ := s.store.ListWatchers(ctx, userID, provider)
+			triggerID := ""
+			for _, w := range existing {
+				if w.TriggerSlug == triggerSlug {
+					triggerID = w.TriggerID
+					break
+				}
+			}
+			watcher := store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, TriggerID: triggerID, Status: "watching", Error: "", UpdatedAt: now}
+			_ = s.store.UpsertWatcher(ctx, watcher)
+			s.publishWatcher(userID, watcher)
+			continue
+		}
+		if !s.triggerTypeConfigurable(ctx, provider, triggerSlug) {
+			continue
+		}
+		triggerID, err := s.composio.UpsertTriggerInstance(ctx, triggerSlug, accountID, userID, map[string]any{})
 		status := "watching"
 		errText := ""
 		if err != nil {
@@ -87,6 +230,24 @@ func (s *Service) EnsureWatchers(ctx context.Context, userID, provider, accountI
 		_ = s.store.UpsertWatcher(ctx, watcher)
 		s.publishWatcher(userID, watcher)
 	}
+}
+
+// triggerTypeConfigurable reports whether a trigger type can be registered
+// without owner input. Types that require configuration (owner, repo, ...)
+// are skipped rather than registered broken; email triggers need nothing.
+func (s *Service) triggerTypeConfigurable(ctx context.Context, provider, triggerSlug string) bool {
+	types, err := s.composio.ListTriggerTypes(ctx, provider)
+	if err != nil {
+		// Cannot inspect: allow the registration attempt (defaults cover it).
+		return true
+	}
+	for _, t := range types {
+		if !strings.EqualFold(t.Slug, triggerSlug) {
+			continue
+		}
+		return len(t.RequiredConfig) == 0
+	}
+	return true
 }
 
 // triggerSlugsFor returns every trigger type Composio exposes for the provider,
@@ -112,6 +273,27 @@ func (s *Service) triggerSlugsFor(ctx context.Context, provider string) []string
 	return defaultTriggerSlugs[provider]
 }
 
+// usableSecret accepts only real secrets; some responses mask them.
+func usableSecret(secret string) string {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" || strings.Contains(trimmed, "*") {
+		return ""
+	}
+	return trimmed
+}
+
+// verificationSecret returns the live subscription secret when known,
+// falling back to the configured env secret.
+func (s *Service) verificationSecret() string {
+	s.secretMu.RLock()
+	live := s.liveSecret
+	s.secretMu.RUnlock()
+	if live != "" {
+		return live
+	}
+	return s.webhookSecret
+}
+
 func (s *Service) publishWatcher(userID string, watcher store.Watcher) {
 	events.Emit(userID, events.TypeWatcherUpdated, events.TopicWatchers, watcher)
 }
@@ -121,10 +303,11 @@ func (s *Service) ListWatchers(ctx context.Context, userID, provider string) ([]
 }
 
 func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, rawBody []byte, headerEventID string, headerTimestamp ...string) error {
-	if s.webhookSecret == "" {
+	secret := s.verificationSecret()
+	if secret == "" {
 		return errors.New("COMPOSIO_WEBHOOK_SECRET is required")
 	}
-	if !verifySignature(s.webhookSecret, signature, rawBody, headerEventID, headerTimestamp...) {
+	if !verifySignature(secret, signature, rawBody, headerEventID, headerTimestamp...) {
 		return errors.New("invalid webhook signature")
 	}
 

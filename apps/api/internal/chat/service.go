@@ -311,7 +311,7 @@ func (s *Service) ActivateIntegration(ctx context.Context, clerkUserID, provider
 		return StateResult{}, err
 	}
 	if s.triggers != nil {
-		s.triggers.EnsureWatchers(ctx, user.ID, provider, existing.ExternalID)
+		s.triggers.EnsureWatchers(ctx, user.ID, provider, existing.ExternalID, nil)
 	}
 
 	_ = tenant.InsertChatMessage(ctx, db, tenant.ChatMessage{

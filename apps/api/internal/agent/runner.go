@@ -183,6 +183,7 @@ agentLoop:
 				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			})
 			acknowledged = true
+			events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 		}
 
 		messages = append(messages, chatMessage{
@@ -968,6 +969,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			Payload:    string(cardPayload),
 			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
+		events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 		return fmt.Sprintf(`{"status":"presented","provider":%q,"name":%q}`, tk.Slug, tk.Name), true
 
 	case "list_composio_tools":
@@ -1038,6 +1040,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 					Payload:    string(cardPayload),
 					CreatedAt:  now,
 				})
+				events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 				return fmt.Sprintf(`{"status":"awaiting_approval","approval_id":%q,"action":%q}`, approvalID, action), true
 			}
 		}
@@ -1094,6 +1097,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			Payload:    string(cardPayload),
 			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
+		events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 		return fmt.Sprintf(`{"status":"awaiting_send","draft_id":%q,"to":%q,"note":"The draft card is shown to the user. Ask them to review it and press Send; the app sends it."}`, draftID, args.To), true
 
 	case "draft_whatsapp":
@@ -1139,6 +1143,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			Payload:    string(cardPayload),
 			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
+		events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 		return fmt.Sprintf(`{"status":"awaiting_send","draft_id":%q,"to":%q,"note":"The draft card is shown to the user. Ask them to review it and press Send; the app sends it."}`, draftID, args.To), true
 
 	case "request_owner_call":
@@ -1181,6 +1186,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			Payload:    string(cardPayload),
 			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
+		events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 		if callErr != nil {
 			return fmt.Sprintf(`{"error":%q,"status":"failed"}`, callErr.Error()), true
 		}
@@ -1506,6 +1512,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 			Payload:    string(cardPayload),
 			CreatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 		})
+		events.Emit(input.UserID, events.TypeChatUpdated, events.TopicChat, nil)
 		encoded, _ := json.Marshal(res)
 		return string(encoded), true
 

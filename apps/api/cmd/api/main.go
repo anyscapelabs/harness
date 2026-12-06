@@ -79,7 +79,11 @@ func main() {
 	routineScheduler := scheduler.New(control, tenants, agentComputer)
 	routineScheduler.Start(workerCtx)
 
-	triggersService := triggers.NewService(control, composioClient, agentComputer, cfg.ComposioWebhookSecret, cfg.ComposioWebhookURL)
+	triggersService := triggers.NewService(control, composioClient, agentComputer, cfg.ComposioWebhookSecret, cfg.ComposioWebhookURL, tenants)
+	if strings.EqualFold(cfg.Environment, "production") && cfg.ComposioAPIKey != "" && strings.TrimSpace(cfg.ComposioWebhookURL) == "" {
+		log.Printf("WARNING: COMPOSIO_WEBHOOK_URL is not set; connected-app watchers cannot receive events")
+	}
+	triggersService.Start(workerCtx)
 	twilioHookService := twiliohook.New(control, tenants, agentComputer, cfg)
 	chatService := chat.NewService(control, tenants, composioClient, memoryService, objectStorage, agentRunner, agentComputer, contactService, triggersService)
 	server := httpapi.New(cfg, control, tenants, authService, onboardingService, chatService, contactService, triggersService, twilioHookService, geoResolver)

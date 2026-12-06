@@ -412,9 +412,10 @@ func (c *Client) isAccountActive(ctx context.Context, userID, slug, accountID st
 
 // TriggerType is one watchable event kind from Composio.
 type TriggerType struct {
-	Slug    string `json:"slug"`
-	Name    string `json:"name"`
-	Toolkit string `json:"toolkit_slug"`
+	Slug           string   `json:"slug"`
+	Name           string   `json:"name"`
+	Toolkit        string   `json:"toolkit_slug"`
+	RequiredConfig []string `json:"-"`
 }
 
 // ListTriggerTypes returns every trigger ("watcher") available for a toolkit,
@@ -461,6 +462,9 @@ func (c *Client) ListTriggerTypes(ctx context.Context, toolkitSlug string) ([]Tr
 				Toolkit struct {
 					Slug string `json:"slug"`
 				} `json:"toolkit"`
+				Config struct {
+					Required []string `json:"required"`
+				} `json:"config"`
 			} `json:"items"`
 			NextCursor string `json:"next_cursor"`
 		}
@@ -471,7 +475,12 @@ func (c *Client) ListTriggerTypes(ctx context.Context, toolkitSlug string) ([]Tr
 			if strings.TrimSpace(item.Slug) == "" {
 				continue
 			}
-			out = append(out, TriggerType{Slug: item.Slug, Name: item.Name, Toolkit: item.Toolkit.Slug})
+			out = append(out, TriggerType{
+				Slug:           item.Slug,
+				Name:           item.Name,
+				Toolkit:        item.Toolkit.Slug,
+				RequiredConfig: item.Config.Required,
+			})
 		}
 		if strings.TrimSpace(list.NextCursor) == "" || len(list.Items) == 0 {
 			break
@@ -600,8 +609,16 @@ func compactSchemaNode(spec map[string]any) map[string]any {
 	return field
 }
 
-func truncateString(value string, max int) string {
-	if max <= 0 || len(value) <= max {
+func firstNonEmptyStr(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func truncateString(value string, max int) string {	if max <= 0 || len(value) <= max {
 		return value
 	}
 	// Cut on a UTF-8 boundary; never emit invalid UTF-8.
@@ -648,7 +665,133 @@ func (c *Client) ExecuteTool(ctx context.Context, toolSlug, userID string, argum
 	return string(raw), nil
 }
 
-func (c *Client) EnableTrigger(ctx context.Context, triggerSlug, connectedAccountID, userID string, config map[string]any) (string, error) {
+// WebhookSubscription is the project-level outbound delivery subscription.
+// Composio POSTs every trigger event to its webhook_url; exactly one
+// subscription exists per project and its secret signs every delivery.
+type WebhookSubscription struct {
+	ID         string `json:"id"`
+	WebhookURL string `json:"webhook_url"`
+	Secret     string `json:"secret"`
+}
+
+// GetWebhookSubscription returns the project's outbound subscription, or a
+// zero value when none exists.
+func (c *Client) GetWebhookSubscription(ctx context.Context) (WebhookSubscription, error) {
+	if c.apiKey == "" {
+		return WebhookSubscription{}, errors.New("composio api key is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/webhook_subscriptions", nil)
+	if err != nil {
+		return WebhookSubscription{}, err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return WebhookSubscription{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return WebhookSubscription{}, fmt.Errorf("composio webhook subscription lookup failed: %s %s", res.Status, truncateString(string(raw), 512))
+	}
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+	var list struct {
+		Items []WebhookSubscription `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		// Some responses return the subscription object directly.
+		var single WebhookSubscription
+		if err2 := json.Unmarshal(raw, &single); err2 == nil && single.WebhookURL != "" {
+			return single, nil
+		}
+		return WebhookSubscription{}, err
+	}
+	if len(list.Items) == 0 {
+		return WebhookSubscription{}, nil
+	}
+	return list.Items[0], nil
+}
+
+// EnsureWebhookSubscription makes the project deliver trigger events to
+// webhookURL, creating the subscription when missing and updating it when the
+// URL changed. The returned secret signs every delivery.
+func (c *Client) EnsureWebhookSubscription(ctx context.Context, webhookURL string) (string, error) {
+	if c.apiKey == "" {
+		return "", errors.New("composio api key is not configured")
+	}
+	if strings.TrimSpace(webhookURL) == "" {
+		return "", errors.New("webhook url is required")
+	}
+
+	existing, err := c.GetWebhookSubscription(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if existing.ID != "" {
+		if strings.TrimRight(existing.WebhookURL, "/") == strings.TrimRight(webhookURL, "/") {
+			return existing.Secret, nil
+		}
+		encoded, err := json.Marshal(map[string]any{"webhook_url": webhookURL})
+		if err != nil {
+			return "", err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, c.baseURL+"/webhook_subscriptions/"+url.PathEscape(existing.ID), bytes.NewReader(encoded))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("x-api-key", c.apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := c.http.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer res.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		if res.StatusCode >= 300 {
+			return "", fmt.Errorf("composio webhook subscription update failed: %s %s", res.Status, truncateString(string(raw), 512))
+		}
+		var updated WebhookSubscription
+		if err := json.Unmarshal(raw, &updated); err != nil {
+			return "", err
+		}
+		return updated.Secret, nil
+	}
+
+	encoded, err := json.Marshal(map[string]any{
+		"webhook_url":    webhookURL,
+		"enabled_events": []string{"composio.trigger.message"},
+		"version":        "V3",
+	})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/webhook_subscriptions", bytes.NewReader(encoded))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	if res.StatusCode >= 300 {
+		return "", fmt.Errorf("composio webhook subscription create failed: %s %s", res.Status, truncateString(string(raw), 512))
+	}
+	var created WebhookSubscription
+	if err := json.Unmarshal(raw, &created); err != nil {
+		return "", err
+	}
+	return created.Secret, nil
+}
+
+// UpsertTriggerInstance creates or updates the trigger instance for a slug
+// on the user's connected account (idempotent). Delivery itself is governed
+// by the project webhook subscription, not the trigger config.
+func (c *Client) UpsertTriggerInstance(ctx context.Context, triggerSlug, connectedAccountID, userID string, config map[string]any) (string, error) {
 	if c.apiKey == "" {
 		return "", errors.New("composio api key is not configured")
 	}
@@ -656,19 +799,17 @@ func (c *Client) EnableTrigger(ctx context.Context, triggerSlug, connectedAccoun
 		config = map[string]any{}
 	}
 	body := map[string]any{
+		"user_id":        userID,
 		"trigger_config": config,
 	}
 	if connectedAccountID != "" {
 		body["connected_account_id"] = connectedAccountID
 	}
-	if userID != "" {
-		body["user_id"] = userID
-	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return "", err
 	}
-	endpoint := fmt.Sprintf("%s/triggers_types/%s/instances", c.baseURL, url.PathEscape(triggerSlug))
+	endpoint := fmt.Sprintf("%s/trigger_instances/%s/upsert", c.baseURL, url.PathEscape(triggerSlug))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return "", err
@@ -683,7 +824,7 @@ func (c *Client) EnableTrigger(ctx context.Context, triggerSlug, connectedAccoun
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	if res.StatusCode >= 300 {
-		return "", fmt.Errorf("composio trigger enable failed: %s %s", res.Status, string(raw))
+		return "", fmt.Errorf("composio trigger upsert failed: %s %s", res.Status, truncateString(string(raw), 512))
 	}
 	var parsed struct {
 		ID        string `json:"id"`
@@ -696,4 +837,77 @@ func (c *Client) EnableTrigger(ctx context.Context, triggerSlug, connectedAccoun
 		return parsed.ID, nil
 	}
 	return "", nil
+}
+
+// ActiveTriggerInstance is one live trigger instance in the project.
+type ActiveTriggerInstance struct {
+	TriggerID          string `json:"trigger_id"`
+	TriggerSlug        string `json:"trigger_slug"`
+	ConnectedAccountID string `json:"connected_account_id"`
+}
+
+// ListActiveTriggerInstances returns every live trigger instance in the
+// project so reconcilers only register what is actually missing.
+func (c *Client) ListActiveTriggerInstances(ctx context.Context) ([]ActiveTriggerInstance, error) {
+	if c.apiKey == "" {
+		return nil, errors.New("composio api key is not configured")
+	}
+	out := make([]ActiveTriggerInstance, 0)
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		params := url.Values{}
+		params.Set("limit", "100")
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/trigger_instances/active?"+params.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", c.apiKey)
+		res, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		res.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if res.StatusCode >= 300 {
+			return nil, fmt.Errorf("composio list active triggers failed: %s %s", res.Status, truncateString(string(raw), 512))
+		}
+		var list struct {
+			Items []struct {
+				ID                string `json:"id"`
+				TriggerID         string `json:"trigger_id"`
+				TriggerSlug       string `json:"trigger_slug"`
+				ConnectedAccount  string `json:"connected_account_id"`
+				ConnectedAccountN struct {
+					ID string `json:"id"`
+				} `json:"connected_account"`
+			} `json:"items"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			slug := item.TriggerSlug
+			account := item.ConnectedAccount
+			if account == "" {
+				account = item.ConnectedAccountN.ID
+			}
+			out = append(out, ActiveTriggerInstance{
+				TriggerID:          firstNonEmptyStr(item.TriggerID, item.ID),
+				TriggerSlug:        slug,
+				ConnectedAccountID: account,
+			})
+		}
+		if strings.TrimSpace(list.NextCursor) == "" || len(list.Items) == 0 {
+			break
+		}
+		cursor = list.NextCursor
+	}
+	return out, nil
 }
