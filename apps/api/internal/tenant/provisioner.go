@@ -1245,6 +1245,15 @@ func ReadRoutine(ctx context.Context, db *sql.DB, id string) (Routine, error) {
 	return item, err
 }
 
+func UpdateRoutine(ctx context.Context, db *sql.DB, routine Routine) error {
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE routines SET title = ?, instructions = ?, schedule = ?, cron = ?, timezone = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+		routine.Title, routine.Instructions, routine.Schedule, routine.Cron, routine.Timezone, routine.NextRunAt, time.Now().UTC().Format(time.RFC3339Nano), routine.ID,
+	)
+	return err
+}
+
 func UpdateRoutineStatus(ctx context.Context, db *sql.DB, id, status string) error {
 	_, err := db.ExecContext(
 		ctx,

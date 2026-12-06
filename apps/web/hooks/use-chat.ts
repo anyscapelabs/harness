@@ -19,9 +19,11 @@ export function useChatState() {
   return useQuery({
     queryKey: ["chat", "state"],
     enabled: Boolean(isLoaded && isSignedIn),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-    refetchInterval: (query) => (query.state.data?.job_active ? 1500 : false),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    // Always poll so background work (Gmail watchers, routines, WhatsApp) lands
+    // in the chat without a manual refresh; poll faster while a job is running.
+    refetchInterval: (query) => (query.state.data?.job_active ? 1000 : 3000),
     queryFn: async () => {
       const token = await getToken();
       return apiRequest<ChatStateResponse>("/v1/chat/state", { token });

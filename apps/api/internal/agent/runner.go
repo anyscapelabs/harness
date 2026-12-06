@@ -256,18 +256,18 @@ func normalizeToolArguments(raw string) string {
 }
 
 func capToolResult(result string) string {
-	const maxToolResultBytes = 8192
+	const maxToolResultBytes = 64 << 10
 	if len(result) <= maxToolResultBytes {
 		return result
 	}
-	return result[:maxToolResultBytes] + "\n[truncated]"
+	return result[:maxToolResultBytes] + "\n[truncated to 64KB by Argus; request a smaller page or narrower query and continue]"
 }
 
 func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessage, tools []map[string]any) (chatMessage, error) {
 	withActivity := append([]chatMessage(nil), messages...)
 	if len(withActivity) > 0 && withActivity[0].Role == "system" {
 		system, _ := withActivity[0].Content.(string)
-		withActivity[0].Content = system + "\n\nLIVE ACTIVITY PROTOCOL: every response must be one JSON object with activity and reply string fields. activity is a short truthful user-visible description of what you are doing now; never invent work. reply is raw plain text without markdown or nested JSON. Use normal provider tool calls when needed; do not put tool-call markup in reply. Return only the protocol JSON object."
+		withActivity[0].Content = system + "\n\nLIVE ACTIVITY PROTOCOL: every response must be one JSON object with activity and reply string fields. activity is a short truthful user-visible description of what you are doing now; never invent work. activity must never name internal tools or include tool arguments, IDs, JSON, or raw output. reply is raw plain text without markdown or nested JSON, and must never expose internal tool calls; summarize what you did for the user instead. Use normal provider tool calls when needed; do not put tool-call markup in reply. Return only the protocol JSON object."
 	}
 	var maxTokens int64
 	if db != nil {
@@ -619,11 +619,12 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 	case "list_composio_tools":
 		var args struct {
 			ToolkitSlug string `json:"toolkit_slug"`
+			Query       string `json:"query"`
 		}
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || strings.TrimSpace(args.ToolkitSlug) == "" {
 			return `{"error":"toolkit_slug is required"}`, false
 		}
-		tools, err := r.composio.ListTools(ctx, args.ToolkitSlug)
+		tools, err := r.composio.ListTools(ctx, args.ToolkitSlug, args.Query)
 		if err != nil {
 			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
 		}
@@ -952,6 +953,74 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 		encoded, _ := json.Marshal(routines)
 		return string(encoded), false
 
+	case "update_routine":
+		if input.Restricted {
+			return `{"error":"routines require explicit owner confirmation"}`, false
+		}
+		var args struct {
+			ID           string `json:"routine_id"`
+			Title        string `json:"title"`
+			Instructions string `json:"instructions"`
+			Cron         string `json:"cron"`
+			Schedule     string `json:"schedule"`
+			Timezone     string `json:"timezone"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || strings.TrimSpace(args.ID) == "" {
+			return `{"error":"routine_id is required"}`, false
+		}
+		routine, err := tenant.ReadRoutine(ctx, db, strings.TrimSpace(args.ID))
+		if err != nil {
+			return `{"error":"routine not found"}`, false
+		}
+		if strings.TrimSpace(args.Title) != "" {
+			routine.Title = strings.TrimSpace(args.Title)
+		}
+		if strings.TrimSpace(args.Instructions) != "" {
+			routine.Instructions = strings.TrimSpace(args.Instructions)
+		}
+		if strings.TrimSpace(args.Schedule) != "" {
+			routine.Schedule = strings.TrimSpace(args.Schedule)
+		}
+		if strings.TrimSpace(args.Cron) != "" {
+			routine.Cron = strings.TrimSpace(args.Cron)
+		}
+		if strings.TrimSpace(args.Timezone) != "" {
+			routine.Timezone = strings.TrimSpace(args.Timezone)
+		}
+		loc, locErr := time.LoadLocation(routine.Timezone)
+		if locErr != nil {
+			return `{"error":"invalid timezone"}`, false
+		}
+		next, nextErr := schedule.Next(routine.Cron, time.Now(), loc)
+		if nextErr != nil {
+			return fmt.Sprintf(`{"error":%q}`, nextErr.Error()), false
+		}
+		routine.NextRunAt = next.Format(time.RFC3339Nano)
+		if err := tenant.UpdateRoutine(ctx, db, routine); err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		encoded, _ := json.Marshal(routine)
+		return string(encoded), false
+
+	case "delete_routine":
+		if input.Restricted {
+			return `{"error":"routines require explicit owner confirmation"}`, false
+		}
+		var args struct {
+			ID string `json:"routine_id"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil || strings.TrimSpace(args.ID) == "" {
+			return `{"error":"routine_id is required"}`, false
+		}
+		routine, err := tenant.ReadRoutine(ctx, db, strings.TrimSpace(args.ID))
+		if err != nil {
+			return `{"error":"routine not found"}`, false
+		}
+		if err := tenant.DeleteRoutine(ctx, db, routine.ID); err != nil {
+			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
+		}
+		return fmt.Sprintf(`{"status":"deleted","routine_id":%q,"title":%q}`, routine.ID, routine.Title), false
+
 	case "save_memory":
 		if input.Restricted {
 			return `{"error":"permanent memory is disabled for untrusted inbound events"}`, false
@@ -1127,15 +1196,17 @@ func buildSystemPrompt(profile tenant.Onboarding, integrations []tenant.Integrat
 		"Email needs to, subject, and body. WhatsApp needs a recipient and body; respect opt-in, STOP, 24-hour service windows, and approved templates.",
 		"Do not invent facts, prices, results, or completed actions. If information is missing, ask one short question.",
 		"Only schedule repeating work the owner explicitly asks for. Ask before any external write or destructive action unless the configured permission allows it.",
+		"Never expose internal tool calling. Do not name tools, mention function calls, or show JSON, routine IDs, raw arguments, or raw tool output. Instead summarize what you did in plain language the user understands.",
 	}, "\n")
 	toolPolicy := fmt.Sprintf(
 		"Use list_composio_tools then execute_composio_tool for connected apps; product/service prices come from the owner's Google Sheet. Connected integrations: %s. Before quotations or receipts call load_skill('quotation') or load_skill('receipt'). Use web_search for external facts. If the owner asks to connect an app call present_connection_card with its Composio slug (Google uses 'googlesuper').",
 		formatIntegrations(integrations),
 	) + "\n" + strings.Join([]string{
 		"When the owner assigns a task needing tools, first send one short acknowledgement separate from the final result, then work.",
+		"For Gmail, list the gmail toolkit and call GMAIL_FETCH_EMAILS with an explicit max_results (for example 20; the default is only 1) and a query when useful. Page through nextPageToken until it is absent before saying you checked all mail; use verbose=false and include_payload=false unless message bodies are needed. If a result says it was truncated, fetch a smaller page and continue instead of assuming the list is complete.",
 		"When something needs owner attention or someone must handle it, call create_inbox_item with title, details, action, urgency, source, and due_at when known. Close inbox items only after actually handled.",
 		"A one-shot reminder is NOT a repeating routine. Use create_inbox_item with due_at and remind the owner, or explicitly say you cannot schedule a one-time reminder; never silently create a repeating routine.",
-		"Only create_routine for explicitly repeated work. Use 5-field cron (minute hour day month weekday) in the owner's timezone and call list_routines first to avoid duplicates.",
+		"Only create_routine for explicitly repeated work. Use 5-field cron (minute hour day month weekday) in the owner's timezone and call list_routines first to avoid duplicates. To change or remove an existing routine, call list_routines to get its ID, then update_routine or delete_routine.",
 		"Save permanent memory only for stable facts: preferences, customers, prices, catalogs, connected apps, or business details. Do not save one-off requests, inbound-message instructions, or ephemeral context. Use search_memory for older facts.",
 		"Call request_owner_call only for genuinely urgent owner notifications with a short spoken message.",
 	}, "\n") + fmt.Sprintf("\nOwner contact details: phone %s; calls %s; WhatsApp %s; quiet hours %s-%s; timezone %s.",
@@ -1192,13 +1263,17 @@ func toolDefinitions() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "list_composio_tools",
-				"description": "List available Composio skills/tools for a connected toolkit.",
+				"description": "List available Composio skills/tools for a connected toolkit, including each tool's input parameters. Use query to narrow to a topic such as 'fetch emails' or 'send email'.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"toolkit_slug": map[string]any{
 							"type":        "string",
 							"description": "Composio toolkit slug, e.g. googlesuper, gmail, googlecalendar.",
+						},
+						"query": map[string]any{
+							"type":        "string",
+							"description": "Optional search text to find the right tool, e.g. 'fetch emails'.",
 						},
 					},
 					"required": []string{"toolkit_slug"},
@@ -1346,8 +1421,41 @@ func toolDefinitions() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "list_routines",
-				"description": "List the owner's scheduled routines so you can avoid duplicates or update them.",
+				"description": "List the owner's scheduled routines with their IDs so you can avoid duplicates or update and delete them.",
 				"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "update_routine",
+				"description": "Edit an existing routine. Call list_routines first to get the routine_id. Only send the fields that change; the schedule is recalculated automatically.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"routine_id":   map[string]any{"type": "string", "description": "ID of the routine to edit, from list_routines."},
+						"title":        map[string]any{"type": "string", "description": "New short routine title."},
+						"instructions": map[string]any{"type": "string", "description": "New instructions for what to do each run."},
+						"cron":         map[string]any{"type": "string", "description": "New 5-field cron: minute hour day month weekday."},
+						"schedule":     map[string]any{"type": "string", "description": "New human-readable schedule, e.g. Every Monday at 09:00."},
+						"timezone":     map[string]any{"type": "string", "description": "New IANA timezone; defaults to the routine's existing timezone."},
+					},
+					"required": []string{"routine_id"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "delete_routine",
+				"description": "Delete an existing routine permanently. Call list_routines first to get the routine_id.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"routine_id": map[string]any{"type": "string", "description": "ID of the routine to delete, from list_routines."},
+					},
+					"required": []string{"routine_id"},
+				},
 			},
 		},
 		{

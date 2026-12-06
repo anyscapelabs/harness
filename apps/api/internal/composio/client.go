@@ -43,9 +43,10 @@ type ConnectedAccount struct {
 }
 
 type ToolSpec struct {
-	Slug        string `json:"slug"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Slug            string         `json:"slug"`
+	Name            string         `json:"name"`
+	Description     string         `json:"description"`
+	InputParameters map[string]any `json:"input_parameters,omitempty"`
 }
 
 func NewClient(baseURL, apiKey, googleAuthID string) *Client {
@@ -408,34 +409,130 @@ func (c *Client) isAccountActive(ctx context.Context, userID, slug, accountID st
 	return len(list.Items) > 0, nil
 }
 
-func (c *Client) ListTools(ctx context.Context, toolkitSlug string) ([]ToolSpec, error) {
+func (c *Client) ListTools(ctx context.Context, toolkitSlug, query string) ([]ToolSpec, error) {
 	if c.apiKey == "" {
 		return nil, errors.New("composio api key is not configured")
 	}
-	query := url.Values{}
-	query.Set("toolkit_slugs", strings.ToLower(strings.TrimSpace(toolkitSlug)))
-	query.Set("limit", "25")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/tools?"+query.Encode(), nil)
-	if err != nil {
-		return nil, err
+	slug := strings.ToLower(strings.TrimSpace(toolkitSlug))
+	if slug == "" {
+		return nil, errors.New("toolkit slug is required")
 	}
-	req.Header.Set("x-api-key", c.apiKey)
-	res, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
+	query = strings.TrimSpace(query)
+
+	out := make([]ToolSpec, 0)
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		params := url.Values{}
+		params.Set("toolkit_slug", slug)
+		params.Set("limit", "100")
+		if query != "" {
+			params.Set("query", query)
+		}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/tools?"+params.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", c.apiKey)
+		res, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		res.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if res.StatusCode >= 300 {
+			return nil, fmt.Errorf("composio list tools failed: %s %s", res.Status, truncateString(string(raw), 4096))
+		}
+		var list struct {
+			Items []struct {
+				Slug            string         `json:"slug"`
+				Name            string         `json:"name"`
+				Description     string         `json:"description"`
+				InputParameters map[string]any `json:"input_parameters"`
+			} `json:"items"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			out = append(out, ToolSpec{
+				Slug:            item.Slug,
+				Name:            item.Name,
+				Description:     truncateString(item.Description, 240),
+				InputParameters: compactToolParameters(item.InputParameters),
+			})
+		}
+		if strings.TrimSpace(list.NextCursor) == "" || len(list.Items) == 0 {
+			break
+		}
+		cursor = list.NextCursor
 	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return nil, fmt.Errorf("composio list tools failed: %s %s", res.Status, string(raw))
+	return out, nil
+}
+
+func compactToolParameters(schema map[string]any) map[string]any {
+	if len(schema) == 0 {
+		return nil
 	}
-	var list struct {
-		Items []ToolSpec `json:"items"`
+	out := map[string]any{}
+	if props, ok := schema["properties"].(map[string]any); ok {
+		compact := make(map[string]any, len(props))
+		for name, raw := range props {
+			spec, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			compact[name] = compactSchemaNode(spec)
+		}
+		out["properties"] = compact
 	}
-	if err := json.NewDecoder(res.Body).Decode(&list); err != nil {
-		return nil, err
+	if required, ok := schema["required"]; ok {
+		out["required"] = required
 	}
-	return list.Items, nil
+	return out
+}
+
+func compactSchemaNode(spec map[string]any) map[string]any {
+	field := map[string]any{}
+	for _, key := range []string{"type", "enum"} {
+		if value, ok := spec[key]; ok {
+			field[key] = value
+		}
+	}
+	if props, ok := spec["properties"].(map[string]any); ok {
+		compact := make(map[string]any, len(props))
+		for name, raw := range props {
+			child, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			compact[name] = compactSchemaNode(child)
+		}
+		field["properties"] = compact
+	}
+	if items, ok := spec["items"].(map[string]any); ok {
+		field["items"] = compactSchemaNode(items)
+	}
+	if required, ok := spec["required"]; ok {
+		field["required"] = required
+	}
+	if len(field) == 0 {
+		return spec
+	}
+	return field
+}
+
+func truncateString(value string, max int) string {
+	if max <= 0 || len(value) <= max {
+		return value
+	}
+	return value[:max] + "..."
 }
 
 func (c *Client) ExecuteTool(ctx context.Context, toolSlug, userID string, arguments map[string]any) (string, error) {
@@ -464,9 +561,13 @@ func (c *Client) ExecuteTool(ctx context.Context, toolSlug, userID string, argum
 		return "", err
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 16384))
+	const maxToolResponseBytes = 4 << 20
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxToolResponseBytes+1))
 	if res.StatusCode >= 300 {
-		return "", fmt.Errorf("composio execute failed: %s %s", res.Status, string(raw))
+		return "", fmt.Errorf("composio execute failed: %s %s", res.Status, truncateString(string(raw), 4096))
+	}
+	if len(raw) > maxToolResponseBytes {
+		return "", fmt.Errorf("composio response exceeded %d bytes; narrow the request (for Gmail, lower max_results or add a query)", maxToolResponseBytes)
 	}
 	return string(raw), nil
 }
@@ -509,8 +610,8 @@ func (c *Client) EnableTrigger(ctx context.Context, triggerSlug, connectedAccoun
 		return "", fmt.Errorf("composio trigger enable failed: %s %s", res.Status, string(raw))
 	}
 	var parsed struct {
-		ID         string `json:"id"`
-		TriggerID  string `json:"trigger_id"`
+		ID        string `json:"id"`
+		TriggerID string `json:"trigger_id"`
 	}
 	if json.Unmarshal(raw, &parsed) == nil {
 		if parsed.TriggerID != "" {
