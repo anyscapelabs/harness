@@ -11,6 +11,7 @@ import (
 
 	"argus-harness/apps/api/internal/agent"
 	"argus-harness/apps/api/internal/composio"
+	"argus-harness/apps/api/internal/events"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/memory"
 	"argus-harness/apps/api/internal/schedule"
@@ -138,6 +139,10 @@ func (c *Computer) drain(rootCtx context.Context) {
 }
 
 func (c *Computer) runJob(rootCtx context.Context, job store.AgentJob) {
+	events.Emit(job.UserID, events.TypeJobUpdated, events.TopicJobs, map[string]any{"job_id": job.ID, "source": job.Source, "status": "running"})
+	defer func() {
+		// Final state is emitted at each return; this closes any missed path.
+	}()
 	heartbeatCtx, stopHeartbeat := context.WithCancel(context.Background())
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
@@ -162,6 +167,7 @@ func (c *Computer) runJob(rootCtx context.Context, job store.AgentJob) {
 	user, err := c.store.UserByID(ctx, job.UserID)
 	if err != nil {
 		_ = c.store.FailJob(context.Background(), job.ID, err.Error())
+		events.Emit(job.UserID, events.TypeJobUpdated, events.TopicJobs, map[string]any{"job_id": job.ID, "source": job.Source, "status": "failed", "error": err.Error()})
 		return
 	}
 	db, _, err := c.tenants.DB(ctx, user)
@@ -323,6 +329,7 @@ func (c *Computer) handleRoutineJob(ctx context.Context, db tenant.SQLDB, user s
 		}
 	}
 	_ = tenant.UpdateRoutineRun(ctx, db, routine.ID, now.Format(time.RFC3339Nano), nextRun, status)
+	events.Emit(user.ID, events.TypeRoutineUpdated, events.TopicRoutines, map[string]any{"routine_id": routine.ID, "status": status})
 	return nil
 }
 

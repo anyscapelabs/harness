@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Client struct {
@@ -409,6 +410,77 @@ func (c *Client) isAccountActive(ctx context.Context, userID, slug, accountID st
 	return len(list.Items) > 0, nil
 }
 
+// TriggerType is one watchable event kind from Composio.
+type TriggerType struct {
+	Slug    string `json:"slug"`
+	Name    string `json:"name"`
+	Toolkit string `json:"toolkit_slug"`
+}
+
+// ListTriggerTypes returns every trigger ("watcher") available for a toolkit,
+// paging through Composio's triggers_types endpoint. An empty list is not an
+// error; callers may fall back to provider-specific defaults.
+func (c *Client) ListTriggerTypes(ctx context.Context, toolkitSlug string) ([]TriggerType, error) {
+	if c.apiKey == "" {
+		return nil, errors.New("composio api key is not configured")
+	}
+	slug := strings.ToLower(strings.TrimSpace(toolkitSlug))
+	if slug == "" {
+		return nil, errors.New("toolkit slug is required")
+	}
+	out := make([]TriggerType, 0)
+	cursor := ""
+	for page := 0; page < 20; page++ {
+		params := url.Values{}
+		params.Set("toolkit_slugs", slug)
+		params.Set("limit", "100")
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/triggers_types?"+params.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", c.apiKey)
+		res, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		res.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if res.StatusCode >= 300 {
+			return nil, fmt.Errorf("composio list trigger types failed: %s %s", res.Status, truncateString(string(raw), 4096))
+		}
+		var list struct {
+			Items []struct {
+				Slug    string `json:"slug"`
+				Name    string `json:"name"`
+				Toolkit struct {
+					Slug string `json:"slug"`
+				} `json:"toolkit"`
+			} `json:"items"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		for _, item := range list.Items {
+			if strings.TrimSpace(item.Slug) == "" {
+				continue
+			}
+			out = append(out, TriggerType{Slug: item.Slug, Name: item.Name, Toolkit: item.Toolkit.Slug})
+		}
+		if strings.TrimSpace(list.NextCursor) == "" || len(list.Items) == 0 {
+			break
+		}
+		cursor = list.NextCursor
+	}
+	return out, nil
+}
+
 func (c *Client) ListTools(ctx context.Context, toolkitSlug, query string) ([]ToolSpec, error) {
 	if c.apiKey == "" {
 		return nil, errors.New("composio api key is not configured")
@@ -531,6 +603,10 @@ func compactSchemaNode(spec map[string]any) map[string]any {
 func truncateString(value string, max int) string {
 	if max <= 0 || len(value) <= max {
 		return value
+	}
+	// Cut on a UTF-8 boundary; never emit invalid UTF-8.
+	for max > 0 && !utf8.RuneStart(value[max]) {
+		max--
 	}
 	return value[:max] + "..."
 }

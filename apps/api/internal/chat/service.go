@@ -15,6 +15,7 @@ import (
 	"argus-harness/apps/api/internal/composio"
 	"argus-harness/apps/api/internal/computer"
 	"argus-harness/apps/api/internal/contact"
+	"argus-harness/apps/api/internal/events"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/memory"
 	"argus-harness/apps/api/internal/schedule"
@@ -263,6 +264,9 @@ func (s *Service) ConfirmIntegration(ctx context.Context, clerkUserID, provider 
 		return StateResult{}, err
 	}
 
+	events.Emit(user.ID, events.TypeIntegrationUpdate, events.TopicIntegrations, map[string]any{"provider": provider, "status": "connected"})
+	events.Emit(user.ID, events.TypeChatUpdated, events.TopicChat, nil)
+
 	return StateResult{
 		AgentOnboarding: profile.AgentOnboarding,
 		FirstName:       profile.FirstName,
@@ -368,6 +372,9 @@ func (s *Service) ActivateIntegration(ctx context.Context, clerkUserID, provider
 		return StateResult{}, err
 	}
 
+	events.Emit(user.ID, events.TypeIntegrationUpdate, events.TopicIntegrations, map[string]any{"provider": provider, "status": "connected"})
+	events.Emit(user.ID, events.TypeChatUpdated, events.TopicChat, nil)
+
 	return StateResult{
 		AgentOnboarding: profile.AgentOnboarding,
 		FirstName:       profile.FirstName,
@@ -424,6 +431,8 @@ func (s *Service) SendMessage(ctx context.Context, clerkUserID, content string) 
 		return StateResult{}, err
 	}
 	s.computer.Wake()
+	events.Emit(user.ID, events.TypeChatUpdated, events.TopicChat, nil)
+	events.Emit(user.ID, events.TypeJobUpdated, events.TopicJobs, map[string]any{"status": "queued", "source": "chat"})
 
 	integrations, err := tenant.ListIntegrations(ctx, db)
 	if err != nil {
@@ -509,6 +518,7 @@ func (s *Service) InboxAction(ctx context.Context, clerkUserID, itemID, action s
 	default:
 		return nil, errors.New("action must be ask, done, or dismissed")
 	}
+	events.Emit(user.ID, events.TypeInboxUpdated, events.TopicInbox, map[string]any{"id": itemID, "action": action})
 	return tenant.ListInboxItems(ctx, db, "all")
 }
 
@@ -558,6 +568,7 @@ func (s *Service) SetRoutineStatus(ctx context.Context, clerkUserID, routineID, 
 	if err := tenant.UpdateRoutineStatus(ctx, db, routineID, status); err != nil {
 		return nil, err
 	}
+	events.Emit(user.ID, events.TypeRoutineUpdated, events.TopicRoutines, map[string]any{"routine_id": routineID, "status": status})
 	return tenant.ListRoutines(ctx, db)
 }
 
@@ -606,6 +617,7 @@ func (s *Service) DeleteRoutine(ctx context.Context, clerkUserID, routineID stri
 	if err := tenant.DeleteRoutine(ctx, db, routineID); err != nil {
 		return nil, err
 	}
+	events.Emit(user.ID, events.TypeRoutineUpdated, events.TopicRoutines, map[string]any{"routine_id": routineID, "deleted": true})
 	return tenant.ListRoutines(ctx, db)
 }
 
@@ -660,6 +672,7 @@ func (s *Service) CreateRoutine(ctx context.Context, clerkUserID string, input R
 	}); err != nil {
 		return nil, err
 	}
+	events.Emit(user.ID, events.TypeRoutineUpdated, events.TopicRoutines, map[string]any{"status": "created"})
 	return tenant.ListRoutines(ctx, db)
 }
 

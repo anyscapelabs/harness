@@ -14,7 +14,7 @@ export function useInbox(filter: "open" | "done" | "all") {
   return useQuery({
     queryKey: ["inbox", filter],
     enabled: Boolean(isLoaded && isSignedIn),
-    refetchInterval: 30_000,
+    // Real-time updates arrive via SSE (useEventStream); no polling needed.
     queryFn: async () => {
       const token = await getToken();
       return apiRequest<{ items: InboxItem[] }>(`/v1/inbox?filter=${filter}`, {

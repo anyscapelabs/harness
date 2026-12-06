@@ -15,6 +15,7 @@ import (
 
 	"argus-harness/apps/api/internal/composio"
 	"argus-harness/apps/api/internal/computer"
+	"argus-harness/apps/api/internal/events"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/store"
 )
@@ -37,32 +38,82 @@ func NewService(control *store.Store, composioClient *composio.Client, comp *com
 	}
 }
 
+// defaultTriggerSlugs are used when Composio cannot list trigger types for a
+// provider; gmail watching must never silently degrade to nothing.
+var defaultTriggerSlugs = map[string][]string{
+	"googlesuper": {"GMAIL_NEW_GMAIL_MESSAGE"},
+}
+
+// EnsureWatchers registers real-time watchers for EVERYTHING a connected
+// provider can emit: it enumerates every Composio trigger type for the
+// provider's toolkit and registers each one, instead of only watching new
+// mail. Every state change is published in real time (watcher.updated) so
+// subscribers see status flips without polling. Registration is per-trigger
+// resilient: one failing trigger never blocks the rest, and each trigger's
+// status is recorded independently in the watchers table.
 func (s *Service) EnsureWatchers(ctx context.Context, userID, provider, accountID string) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "gmail" {
 		provider = "googlesuper"
 	}
-	triggerSlug := "GMAIL_NEW_GMAIL_MESSAGE"
-	if provider != "googlesuper" {
+	if provider == "" {
 		return
 	}
+
+	triggerSlugs := s.triggerSlugsFor(ctx, provider)
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if !s.composio.Configured() {
-		_ = s.store.UpsertWatcher(ctx, store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, Status: "not_watching", Error: "composio api key is not configured", UpdatedAt: now})
+		for _, triggerSlug := range triggerSlugs {
+			watcher := store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, Status: "not_watching", Error: "composio api key is not configured", UpdatedAt: now}
+			_ = s.store.UpsertWatcher(ctx, watcher)
+			s.publishWatcher(userID, watcher)
+		}
 		return
 	}
 	cfg := map[string]any{}
 	if s.webhookURL != "" {
 		cfg["webhook_url"] = s.webhookURL
 	}
-	triggerID, err := s.composio.EnableTrigger(ctx, triggerSlug, accountID, userID, cfg)
-	status := "watching"
-	errText := ""
-	if err != nil {
-		status = "not_watching"
-		errText = err.Error()
+	for _, triggerSlug := range triggerSlugs {
+		triggerID, err := s.composio.EnableTrigger(ctx, triggerSlug, accountID, userID, cfg)
+		status := "watching"
+		errText := ""
+		if err != nil {
+			status = "not_watching"
+			errText = err.Error()
+		}
+		watcher := store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, TriggerID: triggerID, Status: status, Error: errText, UpdatedAt: now}
+		_ = s.store.UpsertWatcher(ctx, watcher)
+		s.publishWatcher(userID, watcher)
 	}
-	_ = s.store.UpsertWatcher(ctx, store.Watcher{UserID: userID, Provider: provider, TriggerSlug: triggerSlug, TriggerID: triggerID, Status: status, Error: errText, UpdatedAt: now})
+}
+
+// triggerSlugsFor returns every trigger type Composio exposes for the provider,
+// falling back to a provider-specific default (or none) when listing fails.
+func (s *Service) triggerSlugsFor(ctx context.Context, provider string) []string {
+	if s.composio.Configured() {
+		if types, err := s.composio.ListTriggerTypes(ctx, provider); err == nil && len(types) > 0 {
+			seen := make(map[string]bool, len(types))
+			slugs := make([]string, 0, len(types))
+			for _, t := range types {
+				slug := strings.TrimSpace(t.Slug)
+				if slug == "" || seen[slug] {
+					continue
+				}
+				seen[slug] = true
+				slugs = append(slugs, slug)
+			}
+			if len(slugs) > 0 {
+				return slugs
+			}
+		}
+	}
+	return defaultTriggerSlugs[provider]
+}
+
+func (s *Service) publishWatcher(userID string, watcher store.Watcher) {
+	events.Emit(userID, events.TypeWatcherUpdated, events.TopicWatchers, watcher)
 }
 
 func (s *Service) ListWatchers(ctx context.Context, userID, provider string) ([]store.Watcher, error) {
@@ -94,6 +145,7 @@ func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, r
 	}
 
 	eventID := firstNonEmpty(headerEventID, envelope.DeliveryID, envelope.ID, envelope.Metadata.ID)
+	deliveryID := eventID
 
 	userID := strings.TrimSpace(envelope.Metadata.UserID)
 	if userID == "" {
@@ -142,6 +194,21 @@ func (s *Service) HandleComposioWebhook(ctx context.Context, signature string, r
 	} else if err := s.store.EnqueueJob(ctx, job); err != nil {
 		return err
 	}
+
+	// Real-time notification that a watcher fired; the agent job that follows
+	// will stream its own progress and results.
+	events.Emit(user.ID, events.TypeWatcherEvent, events.TopicWatchers, map[string]any{
+		"trigger_slug": triggerSlug,
+		"channel":      channel,
+		"summary":      summary,
+		"event_id":     deliveryID,
+		"provider":     strings.ToLower(triggerSlug),
+	})
+	events.Emit(user.ID, events.TypeJobUpdated, events.TopicJobs, map[string]any{
+		"status":   "queued",
+		"source":   "webhook",
+		"event_id": deliveryID,
+	})
 
 	s.computer.Wake()
 	return nil

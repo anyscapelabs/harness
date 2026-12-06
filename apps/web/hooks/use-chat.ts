@@ -21,9 +21,8 @@ export function useChatState() {
     enabled: Boolean(isLoaded && isSignedIn),
     staleTime: 0,
     refetchOnWindowFocus: true,
-    // Always poll so background work (Gmail watchers, routines, WhatsApp) lands
-    // in the chat without a manual refresh; poll faster while a job is running.
-    refetchInterval: (query) => (query.state.data?.job_active ? 1000 : 3000),
+    // Real-time updates (watchers, routines, background jobs, WhatsApp) arrive
+    // via SSE (useEventStream) which invalidates this query; no polling needed.
     queryFn: async () => {
       const token = await getToken();
       return apiRequest<ChatStateResponse>("/v1/chat/state", { token });

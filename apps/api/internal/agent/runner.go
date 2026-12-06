@@ -12,10 +12,12 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"argus-harness/apps/api/internal/composio"
 	"argus-harness/apps/api/internal/contact"
 	"argus-harness/apps/api/internal/documents"
+	"argus-harness/apps/api/internal/events"
 	"argus-harness/apps/api/internal/id"
 	"argus-harness/apps/api/internal/memory"
 	"argus-harness/apps/api/internal/schedule"
@@ -112,7 +114,12 @@ func updateActivity(ctx context.Context, db *sql.DB, text string) {
 		return
 	}
 	if len(text) > 240 {
-		text = strings.TrimSpace(text[:237]) + "..."
+		// Cut on a UTF-8 boundary; never emit invalid UTF-8.
+		cut := 237
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = strings.TrimSpace(text[:cut]) + "..."
 	}
 	_ = tenant.SetThreadActivity(ctx, db, text)
 }
@@ -255,12 +262,243 @@ func normalizeToolArguments(raw string) string {
 	return string(normalized)
 }
 
+// maxToolResultBytes bounds how much of one tool result is kept for the model.
+// It is a per-result budget, not a total-context budget; total request size is
+// separately checked against the model-token quota in complete().
+const maxToolResultBytes = 64 << 10
+
+// truncatedKey is the JSON field added to truncated output so the agent can
+// detect truncation reliably instead of inferring it from a trailing marker.
+const truncatedKey = "_argus_truncated"
+
+// capToolResult bounds a tool result to maxToolResultBytes without breaking it.
+//
+// Scalable contract: tool output grows with the underlying data while the
+// model context and per-tool budget are fixed, so truncation must never be
+// silent or corrupting. Output is always returned as valid UTF-8; JSON output
+// is shrunk structurally (arrays shortened, longest strings trimmed, explicit
+// truncatedKey metadata added) so it stays parseable; if a JSON payload cannot
+// fit, it is wrapped in a valid envelope instead of being byte-sliced. A raw
+// (non-JSON) payload is cut on a UTF-8 boundary with an explicit marker. The
+// agent must treat any truncated result as incomplete and re-request with a
+// smaller page, narrower query, or cursor/offset paging.
 func capToolResult(result string) string {
-	const maxToolResultBytes = 64 << 10
 	if len(result) <= maxToolResultBytes {
 		return result
 	}
-	return result[:maxToolResultBytes] + "\n[truncated to 64KB by Argus; request a smaller page or narrower query and continue]"
+	if pruned, ok := pruneJSONForBudget(result, maxToolResultBytes); ok {
+		return pruned
+	}
+	return rawTruncatedEnvelope(result, maxToolResultBytes)
+}
+
+// rawTruncatedEnvelope cuts a raw payload on a UTF-8 boundary, reserves room
+// for an explicit marker, and wraps the partial text in a valid JSON envelope
+// so downstream JSON handling never receives corrupted output.
+func rawTruncatedEnvelope(result string, budget int) string {
+	originalBytes := len(result)
+	marker := map[string]any{
+		"original_bytes": originalBytes,
+		"note":           "output is incomplete; request a smaller page or narrower query and continue; never treat truncated output as complete",
+	}
+	// Build the envelope with an empty prefix first to learn reserved space.
+	markerJSON, _ := json.Marshal(marker)
+	reserve := len(markerJSON) + 32
+	keep := budget - reserve
+	if keep < 0 {
+		keep = 0
+	}
+	prefix := utf8SafePrefix(result, keep)
+	env := map[string]any{
+		"partial_output": prefix,
+		truncatedKey:     markerWith(originalBytes, len(prefix)),
+	}
+	out, err := json.Marshal(env)
+	if err != nil {
+		return utf8SafePrefix(result, budget) + "\n[truncated by Argus; output is incomplete]"
+	}
+	// If the envelope overshoots the budget (e.g. escaping expands bytes),
+	// shrink the prefix until it fits.
+	for len(out) > budget && len(prefix) > 0 {
+		overshoot := len(out) - budget
+		cut := len(prefix) - overshoot - 1
+		if cut < 0 {
+			cut = 0
+		}
+		prefix = utf8SafePrefix(prefix, cut)
+		env["partial_output"] = prefix
+		env[truncatedKey] = markerWith(originalBytes, len(prefix))
+		out, err = json.Marshal(env)
+		if err != nil {
+			break
+		}
+	}
+	return string(out)
+}
+
+func markerWith(originalBytes, keptBytes int) map[string]any {
+	return map[string]any{
+		"original_bytes": originalBytes,
+		"kept_bytes":     keptBytes,
+		"note":           "output is incomplete; request a smaller page or narrower query and continue; never treat truncated output as complete",
+	}
+}
+
+func utf8SafePrefix(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	if n < 0 {
+		n = 0
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// pruneJSONForBudget re-marshals parsed JSON shrunk to fit budget. It first
+// shortens the largest arrays (recording dropped counts), then trims the
+// longest strings, adding explicit truncatedKey metadata. It reports ok=false
+// if the input is not JSON or cannot be shrunk to fit.
+func pruneJSONForBudget(raw string, budget int) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return "", false
+	}
+	originalBytes := len(raw)
+	droppedItems := 0
+	droppedStringBytes := 0
+	for {
+		meta := map[string]any{
+			"original_bytes": originalBytes,
+			"note":           "output is incomplete; request a smaller page or narrower query and continue; never treat truncated output as complete",
+		}
+		if droppedItems > 0 {
+			meta["dropped_items"] = droppedItems
+		}
+		if droppedStringBytes > 0 {
+			meta["dropped_string_bytes"] = droppedStringBytes
+		}
+		out, err := marshalWithMeta(value, meta)
+		if err != nil {
+			return "", false
+		}
+		if len(out) <= budget {
+			return out, true
+		}
+		if removed := shrinkLargestArray(value, func(c any) { value = c }); removed > 0 {
+			droppedItems += removed
+			continue
+		}
+		if trimLongestString(value, func(c any) { value = c }) {
+			droppedStringBytes++
+			continue
+		}
+		return "", false
+	}
+}
+
+func marshalWithMeta(value any, meta map[string]any) (string, error) {
+	switch v := value.(type) {
+	case map[string]any:
+		// Copy so we never mutate the parsed tree with our own metadata key.
+		copied := make(map[string]any, len(v)+1)
+		for k, item := range v {
+			copied[k] = item
+		}
+		copied[truncatedKey] = meta
+		out, err := json.Marshal(copied)
+		return string(out), err
+	default:
+		// Top-level arrays/scalars get wrapped so metadata has somewhere to live.
+		out, err := json.Marshal(map[string]any{"data": value, truncatedKey: meta})
+		return string(out), err
+	}
+}
+
+// shrinkLargestArray halves the largest array in the tree,
+// writing the shortened slice back to its parent slot (or the root),
+// and returns how many elements were removed.
+func shrinkLargestArray(root any, assignRoot func(any)) int {
+	bestLen := 0
+	var bestAssign func(any)
+	var bestArr []any
+	var walk func(v any, assign func(any))
+	walk = func(v any, assign func(any)) {
+		switch node := v.(type) {
+		case []any:
+			if len(node) > bestLen {
+				bestLen = len(node)
+				bestAssign = assign
+				bestArr = node
+			}
+			for i := range node {
+				i := i
+				slice := node
+				walk(slice[i], func(child any) { slice[i] = child })
+			}
+		case map[string]any:
+			for key, item := range node {
+				key := key
+				m := node
+				walk(item, func(child any) { m[key] = child })
+			}
+		}
+	}
+	walk(root, assignRoot)
+	if bestAssign == nil || bestLen == 0 {
+		return 0
+	}
+	// Halve in one step instead of removing one element per iteration so
+	// shrinking a huge array takes O(log n) passes, not O(n) re-marshals.
+	keep := bestLen / 2
+	bestAssign(bestArr[:keep])
+	return bestLen - keep
+}
+
+// trimLongestString shortens the longest string in the tree by ~25% (at least
+// one byte), cutting on a UTF-8 boundary. Explicit metadata at the root marks
+// truncation.
+func trimLongestString(root any, assignRoot func(any)) bool {
+	bestLen := 0
+	var bestAssign func(any)
+	var bestStr string
+	var walk func(v any, assign func(any))
+	walk = func(v any, assign func(any)) {
+		switch node := v.(type) {
+		case string:
+			if len(node) > bestLen {
+				bestLen = len(node)
+				bestAssign = assign
+				bestStr = node
+			}
+		case []any:
+			for i := range node {
+				i := i
+				slice := node
+				walk(slice[i], func(child any) { slice[i] = child })
+			}
+		case map[string]any:
+			for key, item := range node {
+				key := key
+				m := node
+				walk(item, func(child any) { m[key] = child })
+			}
+		}
+	}
+	walk(root, assignRoot)
+	if bestAssign == nil || bestLen == 0 {
+		return false
+	}
+	keep := bestLen - (bestLen / 4) - 1
+	if keep < 0 {
+		keep = 0
+	}
+	bestAssign(utf8SafePrefix(bestStr, keep))
+	return true
 }
 
 func (r *Runner) complete(ctx context.Context, db *sql.DB, messages []chatMessage, tools []map[string]any) (chatMessage, error) {
@@ -863,6 +1101,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 		if err := tenant.InsertInboxItem(ctx, db, item); err != nil {
 			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
 		}
+		events.Emit(input.UserID, events.TypeInboxUpdated, events.TopicInbox, item)
 		encoded, _ := json.Marshal(item)
 		return string(encoded), false
 
@@ -893,6 +1132,7 @@ func (r *Runner) executeToolCall(ctx context.Context, db *sql.DB, input RunInput
 		if err := tenant.UpdateInboxStatus(ctx, db, strings.TrimSpace(args.ID), status); err != nil {
 			return fmt.Sprintf(`{"error":%q}`, err.Error()), false
 		}
+		events.Emit(input.UserID, events.TypeInboxUpdated, events.TopicInbox, map[string]any{"id": args.ID, "status": status})
 		return fmt.Sprintf(`{"status":%q,"id":%q}`, status, args.ID), false
 
 	case "create_routine":
@@ -1213,7 +1453,7 @@ func buildSystemPrompt(profile tenant.Onboarding, integrations []tenant.Integrat
 		displayPhone(profile.Phone), contactState(profile.PhoneVerifiedAt != "" && profile.CallConsentAt != "" && profile.CallEnabled, "on", "off"), contactState(profile.WhatsAppOptedInAt != "", "connected", "not connected"), quietStart(profile.QuietHoursStart), quietEnd(profile.QuietHoursEnd), timezone)
 	failurePolicy := strings.Join([]string{
 		"On a tool error, say what failed briefly; do not repeat the identical call more than once. Try a sensible alternative once if safe, otherwise report what is blocked.",
-		"If a result is truncated, work with what is available and say it is incomplete. Never treat truncated output as complete.",
+		"If a tool result is truncated (a _argus_truncated field, a [truncated ...] marker, a partial_output wrapper, or an error that output was too large), the output is INCOMPLETE and must never be treated as complete. First recover what you can: re-issue the call with a smaller page (lower max_results/limit/page size), narrower query or filters, or page through cursor/nextPageToken/offset until the missing data is fetched, then accumulate. If you cannot recover the missing data within your step budget, finish with what you have and clearly say the answer is based on incomplete output and what remains unverified. JSON arrays shortened with dropped_items and strings cut with dropped_string_bytes are signs entries were omitted; re-request those specifics with narrower queries rather than guessing them.",
 		"If you run out of steps or time, summarize what you did and what remains.",
 	}, "\n")
 

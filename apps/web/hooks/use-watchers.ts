@@ -20,7 +20,7 @@ export function useWatchers(provider: string, enabled = true) {
   return useQuery({
     queryKey: ["watchers", provider],
     enabled: enabled && isLoaded && isSignedIn && Boolean(provider),
-    refetchInterval: enabled ? 5000 : false,
+    // Real-time updates arrive via SSE (useEventStream); no polling needed.
     queryFn: async () => {
       const token = await getToken();
       return apiRequest<{ watchers: Watcher[] }>(`/v1/triggers/watchers?provider=${encodeURIComponent(provider)}`, { token });

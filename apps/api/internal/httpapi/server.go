@@ -2,16 +2,19 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"argus-harness/apps/api/internal/auth"
 	"argus-harness/apps/api/internal/chat"
 	"argus-harness/apps/api/internal/config"
 	"argus-harness/apps/api/internal/contact"
+	"argus-harness/apps/api/internal/events"
 	"argus-harness/apps/api/internal/geo"
 	"argus-harness/apps/api/internal/onboarding"
 	"argus-harness/apps/api/internal/ratelimit"
@@ -21,6 +24,7 @@ import (
 	"argus-harness/apps/api/internal/twiliohook"
 
 	"github.com/clerk/clerk-sdk-go/v2"
+	clerkhttp "github.com/clerk/clerk-sdk-go/v2/http"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -106,6 +110,12 @@ func (s *Server) Router() http.Handler {
 		r.Put("/v1/permissions", s.permissionsUpdate)
 		r.Post("/v1/assets/logo", s.uploadLogo)
 		r.Post("/v1/assets", s.uploadAsset)
+	})
+	// Real-time stream. Native EventSource cannot send headers, so the Clerk
+	// token may be supplied as access_token/token query param.
+	r.Group(func(r chi.Router) {
+		r.Use(clerkhttp.RequireHeaderAuthorization(clerkhttp.AuthorizationJWTExtractor(sseTokenExtractor)))
+		r.Get("/v1/events/stream", s.eventStream)
 	})
 	return r
 }
@@ -1024,4 +1034,93 @@ func clientIP(r *http.Request) string {
 
 func (s *Server) Shutdown() error {
 	return s.store.Close()
+}
+
+func sseTokenExtractor(r *http.Request) string {
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); h != "" {
+		return strings.TrimPrefix(h, "Bearer ")
+	}
+	if t := strings.TrimSpace(r.URL.Query().Get("access_token")); t != "" {
+		return t
+	}
+	return strings.TrimSpace(r.URL.Query().Get("token"))
+}
+
+// eventStream is a Server-Sent Events stream of real-time updates. Events are
+// hints to re-fetch authoritative state; a resync event asks clients to reload.
+func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) {
+	claims, ok := clerk.SessionClaimsFromContext(r.Context())
+	if !ok || claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	user, err := s.store.UserByClerkID(r.Context(), claims.Subject)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	// Long-lived stream: clear the server write timeout for this connection.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "retry: 3000\n\n")
+	flusher.Flush()
+
+	ch, cancel := events.Default.Subscribe(user.ID)
+	defer cancel()
+
+	// Send an initial resync so a (re)connecting client always syncs state.
+	writeSSE(w, events.Event{Type: events.TypeResync, UserID: user.ID, TenantID: user.TenantID, Time: time.Now().UTC().Format(time.RFC3339Nano)})
+	flusher.Flush()
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if err := writeSSE(w, ev); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func writeSSE(w http.ResponseWriter, ev events.Event) error {
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if ev.ID != "" {
+		if _, err := fmt.Fprintf(w, "id: %s\n", ev.ID); err != nil {
+			return err
+		}
+	}
+	if ev.Type != "" {
+		if _, err := fmt.Fprintf(w, "event: %s\n", ev.Type); err != nil {
+			return err
+		}
+	}
+	_, err = fmt.Fprintf(w, "data: %s\n\n", data)
+	return err
 }
